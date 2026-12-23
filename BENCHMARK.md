@@ -121,7 +121,7 @@ LINGUA_MODELS=out/models.bin node dev/bench/node.mjs blood dev/bench/texts/all.j
 
 ## Ngram optimization
 
-We compared release builds of `de20abc` and the optimized port on the same Apple M1 Pro with Blood 0.0.19 and Node.js 24.15.0. The detector now visits each distinct ngram prefix once per model. The largest gains came from low accuracy mode and short texts. For native high accuracy, the mean time for subject lines fell from 0.318 to 0.215 ms. Emails mostly use the existing trigram path and averaged 1.134 ms before and 1.141 ms after.
+This earlier step came before the shared index. All its measurements, including memory and packing, use the per-language pack. We compared release builds of `de20abc` and `817e109` on the same Apple M1 Pro with Blood 0.0.19 and Node.js 24.15.0. From `817e109` on, the detector visited each distinct ngram prefix once per model. The largest gains came from low accuracy mode and short texts. For native high accuracy, the mean time for subject lines fell from 0.318 to 0.215 ms. Emails mostly used the existing trigram path and averaged 1.134 ms before and 1.141 ms after.
 
 | Runtime and mode | Median before → after (ms) | Mean before → after (ms) | p99 before → after (ms) |
 |---|---:|---:|---:|
@@ -132,11 +132,11 @@ We compared release builds of `de20abc` and the optimized port on the same Apple
 
 Each row measures confidence values for all 76 languages on [the 600 texts](dev/bench/texts/all.json). We alternated build order across four paired rounds in fresh processes, with two warmup passes and three measured passes each, giving 7,200 calls per build per row. The parallel native benchmark used eight measured passes per round. Its median time for the whole batch fell from 61.08 to 57.23 ms. The machine was shared, so small differences and tail latencies may reflect other activity.
 
-For a native run use `out/lingua-cli bench out/models.bin dev/bench/texts/all.json out/bench.json high single 2 3`. For WebAssembly use `node dev/bench/node.mjs blood dev/bench/texts/all.json out/bench.json high 2 3`. Substitute `low` for `high` to test low accuracy.
+To repeat it, build both commits and create the pack with their own `pack` command. For a native run use `out/lingua-cli bench out/models.bin dev/bench/texts/all.json out/bench.json high single 2 3`. For WebAssembly use `node dev/bench/node.mjs blood dev/bench/texts/all.json out/bench.json high 2 3`. Substitute `low` for `high` to test low accuracy.
 
 ### Node.js memory before and after
 
-The optimization showed no consistent reduction in Node.js memory use. Both builds load the same 290 MB model pack into WebAssembly memory. High accuracy peak RSS was lower in 6 of 18 pairs and low accuracy peak RSS was lower in 7 of 18 pairs.
+The optimization showed no consistent reduction in Node.js memory use. Both builds loaded the same 290 MB model pack into WebAssembly memory. High accuracy peak RSS was lower in 6 of 18 pairs and low accuracy peak RSS was lower in 7 of 18 pairs.
 
 | Mode | Median RSS after the run, before → after (MB) | Median peak RSS, before → after (MB) |
 |---|---:|---:|
@@ -147,4 +147,4 @@ We ran the Node.js harness in fresh processes and alternated which build ran fir
 
 ### Native model packing
 
-Packing now writes the index into the same buffer as the model data. Across four paired CLI runs, median peak resident memory fell from 629 MB to 333 MB. The 290,279,570-byte output matched the old pack byte for byte.
+`817e109` wrote the index into the same buffer as the model data. The [shared index](#shared-ngram-index) has since replaced this format. Across four paired CLI runs, median peak resident memory fell from 629 MB to 333 MB. The 290,279,570-byte output matched the old pack byte for byte.
