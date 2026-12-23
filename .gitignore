@@ -1,5 +1,8 @@
 /.blood/
 /out/
+/wasm/LICENSE
+/wasm/lingua.wasm
+/wasm/models.bin
 target/
 __pycache__/
 .DS_Store

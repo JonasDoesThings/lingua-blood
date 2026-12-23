@@ -16,8 +16,8 @@
     "./models.bin": "./models.bin",
     "./package.json": "./package.json"
   },
-  "files": ["lingua.mjs", "lingua.d.mts", "lingua.web.mjs", "lingua.web.d.mts", "lingua-core.mjs", "lingua.wasm", "models.bin"],
+  "files": ["lingua.mjs", "lingua.d.mts", "lingua.web.mjs", "lingua.web.d.mts", "lingua-core.mjs", "lingua.wasm", "models.bin", "prepack.mjs"],
   "engines": { "node": "^20.19.0 || >=22.12.0" },
-  "scripts": { "prepack": "node -e \"for (const f of ['lingua.wasm', 'models.bin']) if (!fs.lstatSync(f).isFile()) throw new Error(f + ' is missing: run dev/npm.sh and publish out/blood-wasm')\"" },
+  "scripts": { "prepack": "node prepack.mjs" },
   "publishConfig": { "access": "public" }
 }

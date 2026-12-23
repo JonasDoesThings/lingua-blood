@@ -97,7 +97,14 @@ out/lingua-cli detect out/models.bin "languages are awesome"
 blood build lingua.wasm --target wasm32-unknown-unknown --emit cdylib --release -o out/lingua.wasm
 ```
 
-`dev/npm.sh` does all of the above and assembles the npm package in `out/blood-wasm`. Publish it with `npm publish ./out/blood-wasm`, and add `--tag rc` for a release candidate.
+`dev/npm.sh` builds and assembles the npm package in `out/blood-wasm` for tests and benchmarks. To publish a release candidate from the checkout, run these commands.
+
+```sh
+cd wasm
+npm publish --tag rc
+```
+
+Both `npm publish` and `npm pack` run `prepack`, which builds the WASM module and model pack automatically. Install Blood and `wasm-ld` first. On macOS, the build uses Homebrew LLVM when available, and `BLOOD_CC` can select another compiler.
 
 ## Where it differs from lingua-rs
 
