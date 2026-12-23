@@ -105,7 +105,8 @@ impl Window for Wide {
     }
 }
 
-/// The sorted windows of a text, repeated ones included. One of the lists is empty.
+/// The sorted windows of a text. Repeated ones are removed only above `CHUNK_THRESHOLD`, so how often
+/// a window occurs here says nothing about the text. One of the lists is empty.
 struct Windows { narrow: Vec<u64>, wide: Vec<Wide>, coding: Coding }
 
 fn Windows.none() -> Windows { Windows { narrow: [], wide: [], coding: Coding { base: 0, width: 1 } } }

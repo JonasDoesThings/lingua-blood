@@ -76,9 +76,10 @@ pub fn Detector.write_state(d: Detector, mut out: [u8]) {
     for i in 0..32u64 { out[42 + i] = d.alphabet_owners[i] }
 }
 
-/// Restores a `Detector` from bytes written by `write_state`.
+/// Restores a `Detector` from bytes written by `write_state`. No other bytes are valid: only the length
+/// is checked here, and a detector made from anything else can trap in a later call.
 @inline
-pub fn Detector.from_state(bytes: [u8]) -> Detector {
+pub fn Detector.from_state(bytes: [u8]) -> Detector requires bytes.len() >= DETECTOR_STATE_BYTES {
     let owners: [u8; 32] = [0; 32]
     for i in 0..32u64 { owners[i] = bytes[42 + i] }
     Detector {

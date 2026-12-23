@@ -1,5 +1,6 @@
-/// Exports for JavaScript. Text, models and results cross as regions of linear memory; a detector
-/// crosses as a handle. The host keeps the model pack in memory for as long as it uses detectors.
+/// Exports for JavaScript. Text, models, results and detectors cross as regions of linear memory. A
+/// detector is `DETECTOR_STATE_BYTES` bytes that the host allocates, passes to every call and frees.
+/// The host keeps the model pack in memory for as long as it uses detectors.
 namespace lingua.wasm
 
 /// Size of the region `lingua_confidence_values` fills: 76 values, then 76 language numbers.
