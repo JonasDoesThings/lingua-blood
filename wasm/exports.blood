@@ -45,8 +45,7 @@ pub fn languages(mut out: [u8]) -> u32 {
 pub fn detector_new(models: [u8], lo: u64, hi: u64, distance: f64, is_low_accuracy: u32, mut state_out: [u8]) -> u32 {
     if state_out.len() < lingua.DETECTOR_STATE_BYTES { return 0 }
     try {
-        let masked_hi = hi & 0xfffu64
-        let b = lingua.DetectorBuilder.from_set(lingua.LanguageSet { lo, hi: masked_hi })?.with_minimum_relative_distance(distance)?
+        let b = lingua.DetectorBuilder.from_set(lingua.LanguageSet { lo, hi })?.with_minimum_relative_distance(distance)?
         if is_low_accuracy != 0 { b = b.with_low_accuracy_mode() }
         let d = b.build(lingua.Models.trusted(models))
         d.write_state(mut state_out)

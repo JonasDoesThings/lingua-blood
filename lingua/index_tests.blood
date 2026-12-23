@@ -203,6 +203,23 @@ test "texts far above 64 KB keep every window once" {
     } }
 }
 
+test "raw language sets keep the last language and ignore unused bits" {
+    let pack = pack_of(small_source())
+    let models = Models.from_bytes(pack.view_of())?
+    let d = DetectorBuilder.from_set(LanguageSet { lo: 1, hi: 0x8000_0000_0000_1800u64 })?.build(models)
+    let values = d.compute_language_confidence_values(models, "")
+    assert values.len() == 2
+    assert values[0].language == ALL_LANGUAGES[0]
+    assert values[1].language == ALL_LANGUAGES[75]
+}
+
+test "raw language sets with only unused bits are empty" {
+    assert (try {
+        let _ = DetectorBuilder.from_set(LanguageSet { lo: 0, hi: 0x1000 })?
+        false
+    } catch { BuilderError.MissingLanguage => true, BuilderError.MinimumRelativeDistance => false })
+}
+
 test "unique and common ngrams decide before the scores do" {
     let pack = pack_of(small_source())
     let models = Models.from_bytes(pack.view_of())?

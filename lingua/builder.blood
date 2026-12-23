@@ -21,8 +21,10 @@ pub struct DetectorBuilder {
 }
 
 pub fn DetectorBuilder.from_set(languages: LanguageSet) -> DetectorBuilder fails { BuilderError } {
-    if languages.is_empty() { fail .MissingLanguage }
-    DetectorBuilder.of(languages)
+    // Only the low 12 bits of hi name languages (indices 64 through 75).
+    let valid = LanguageSet { lo: languages.lo, hi: languages.hi & 0xfffu64 }
+    if valid.is_empty() { fail .MissingLanguage }
+    DetectorBuilder.of(valid)
 }
 
 priv fn DetectorBuilder.of(languages: LanguageSet) -> DetectorBuilder {
