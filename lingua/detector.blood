@@ -24,7 +24,7 @@ pub struct Detector {
     priv is_low_accuracy_mode_enabled: bool
     priv is_built_from_one_language: bool
     priv unique_char_languages: Vec<Language>
-    priv languages_with_single_unique_script: LanguageSet
+    priv unigram_languages: LanguageSet
     priv single_language_alphabets: Vec<AlphabetOwner>
     priv models: ModelTable
     priv hash_key: std.crypto.SipKey
@@ -39,13 +39,17 @@ fn Detector.new(models: Models, languages: LanguageSet, minimum_relative_distanc
             alphabets.push(AlphabetOwner { alphabet, language })
         }
     }
+    let unigrams = Language.all_with_single_unique_script()
+    unigrams.insert(.Hindi)
+    unigrams.insert(.Marathi)
+    if languages.len() == 1 { unigrams.insert(.Japanese) }
     let d = Detector {
         languages
         minimum_relative_distance
         is_low_accuracy_mode_enabled
         is_built_from_one_language: languages.len() == 1
         unique_char_languages
-        languages_with_single_unique_script: Language.all_with_single_unique_script()
+        unigram_languages: unigrams.intersect(languages)
         single_language_alphabets: alphabets
         models: ModelTable.new()
         hash_key
@@ -56,6 +60,7 @@ fn Detector.new(models: Models, languages: LanguageSet, minimum_relative_distanc
 
 /// Finds this detector's models in the pack, so later calls don't have to.
 pub fn Detector.load_language_models(mut d: Detector, models: Models) {
+    if models.is_indexed() { d.unload_language_models(); return }
     for l in ALL_LANGUAGES {
         if !d.languages.has(l) { continue }
         d.models.load(models, l, .Ngrams)
@@ -189,18 +194,32 @@ priv fn Detector.confidence_values(d: Detector, models: Models, text: [u8], lang
     }
     let ngrams = seen.as_slice()
     let lcps = seen.lcps_slice()
+    if models.is_indexed() {
+        let index = models.index(.Ngrams) ?? return values
+        let scores = Scores.new()
+        index.score(lowered_text, ngrams, lcps, trigrams_only, mut scores)
+        return normalize(move values, filtered) { l => scores.result(l, trigrams_only) }
+    }
+    normalize(move values, filtered) { l =>
+        if d.models.find(models, l, .Ngrams) is .Some(model) {
+            if trigrams_only {
+                let sum = model.sum_sorted_prefixes(lowered_text, ngrams, lcps)
+                (sum, sum, 0u32)
+            } else {
+                model.score_windows(lowered_text, ngrams, lcps)
+            }
+        } else { (0.0, 0.0, 0u32) }
+    }
+}
+
+/// Keep language order, underflow handling and normalization identical for both pack layouts.
+priv fn normalize(move values: Vec<ConfidenceValue>, filtered: LanguageSet, score: Language -> (f64, f64, u32)) -> Vec<ConfidenceValue> {
     let denominator: f64 = 0.0
     let best: Option<Language> = .None
     let best_sum: f64 = 0.0
     for v in mut values {
         if !filtered.has(v.language) { continue }
-        let .Some(model) = d.models.find(models, v.language, .Ngrams) else { continue }
-        let (total, first, count) = if trigrams_only {
-            let sum = model.sum_sorted_prefixes(lowered_text, ngrams, lcps)
-            (sum, sum, 0u32)
-        } else {
-            model.score_windows(lowered_text, ngrams, lcps)
-        }
+        let (total, first, count) = score(v.language)
         if total >= 0.0 { continue }
         // Rust uses the first ngram length to break ties when every exponential underflows.
         if first < 0.0 && (best.is_none() || first >= best_sum) {
@@ -237,7 +256,7 @@ priv fn only(move values: Vec<ConfidenceValue>, language: Language) -> Vec<Confi
 
 /// Highest confidence first; equal ones in declaration order.
 priv fn sort_values(mut values: Vec<ConfidenceValue>) {
-    values.sort_by { (a: ConfidenceValue, b: ConfidenceValue) -> Ordering =>
+    values.sort_unstable_by { (a: ConfidenceValue, b: ConfidenceValue) -> Ordering =>
         if a.value > b.value { .Less } else if a.value < b.value { .Greater } else { a.language.index().cmp(b.language.index()) }
     }
 }
@@ -252,9 +271,17 @@ priv fn Detector.detect_with_unique_and_common_ngrams(d: Detector, models: Model
     seen.collect_windows(text, words)
     let windows = seen.as_slice()
     let lcps = seen.lcps_slice()
+    if models.is_indexed() {
+        let unique = models.index(.UniqueNgrams) ?? return .None
+        let hits = unique.matches(text, windows, lcps, d.languages, d.unigram_languages, true)
+        if hits.len() == 1 { return hits.first() }
+        if !d.is_built_from_one_language { return .None }
+        let common = models.index(.MostCommonNgrams) ?? return .None
+        return common.matches(text, windows, lcps, d.languages, d.unigram_languages, false).first()
+    }
     for l in ALL_LANGUAGES {
         if !d.languages.has(l) { continue }
-        let unigrams = l == .Hindi || l == .Marathi || l == .Japanese && d.is_built_from_one_language || d.languages_with_single_unique_script.has(l)
+        let unigrams = d.unigram_languages.has(l)
         let hit = if d.models.find(models, l, .UniqueNgrams) is .Some(model) {
             model.contains_window_prefix(text, windows, lcps, fst.ShortNgrams { unigrams, bigrams: true })
         } else { false }
@@ -422,6 +449,14 @@ fn Detector.filter_by_rules(_d: Detector, text: [u8], words: [Span], languages: 
 
     // Every character in RULE_CHARACTERS is non-ASCII (>= U+00C0).
     if non_ascii_words.is_empty() { return filtered }
+
+    // A non-ASCII scalar belongs to at most one rule. Even if every one
+    // voted for the same language, could it reach the filtering threshold?
+    let possible: u64 = 0
+    for word in non_ascii_words {
+        for b in word.slice(text) { if b >= 0xc0 { possible += 1 } }
+    }
+    if possible.to_f64() < half_word_count { return filtered }
 
     let counts: [u32; 76] = [0; 76]
     for rule in 0..CHARACTER_RULE_COUNT {

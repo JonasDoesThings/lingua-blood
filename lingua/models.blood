@@ -2,7 +2,8 @@
 ///
 /// lingua-rs compiles its model files into the binary. Blood can't embed files, so the port packs
 /// the same files, byte for byte, behind an index. Programs map the pack read-only; WebAssembly
-/// hosts copy it into linear memory.
+/// hosts copy it into linear memory. The optional LINGUA02 detection pack
+/// shares one index across languages per kind (see index.blood).
 ///
 ///   0   "LINGUA01"
 ///   8   u32 language count, u32 kinds per language (3)
@@ -35,11 +36,17 @@ pub struct Models { bytes: [u8] }
 
 pub fn Models.from_bytes(bytes: [u8]) -> Models fails { ModelError } {
     let index_end = PACK_INDEX + LANGUAGE_COUNT * 48
-    if bytes.len() < index_end || std.bytes.load_u64_le(bytes, 0) != PACK_MAGIC { fail .NotAPack }
+    if bytes.len() < PACK_INDEX { fail .NotAPack }
+    let magic = std.bytes.load_u64_le(bytes, 0)
+    if magic != INDEX_MAGIC && (magic != PACK_MAGIC || bytes.len() < index_end) { fail .NotAPack }
     let languages = std.bytes.load_u32_le(bytes, 8)
     if languages.to_u64() != LANGUAGE_COUNT { fail .WrongLanguageCount { got: languages } }
     if std.bytes.load_u32_le(bytes, 12) != 3 { fail .NotAPack }
     let m = Models { bytes }
+    if m.is_indexed() {
+        for k in ALL_MODEL_KINDS { let _ = m.index(k)? }
+        return m
+    }
     for l in ALL_LANGUAGES { for k in ALL_MODEL_KINDS {
         let (at, len) = m.range(l, k)
         if at > bytes.len() || len > bytes.len() - at { fail .Truncated }
@@ -51,14 +58,15 @@ pub fn Models.from_bytes(bytes: [u8]) -> Models fails { ModelError } {
 @inline(always)
 pub fn Models.trusted(bytes: [u8]) -> Models { Models { bytes } }
 
-/// Offset and length of one model file inside the pack.
+/// Offset and length of one original model file, or (0, 0) for a shared index.
 @inline
 pub fn Models.range(m: Models, l: Language, kind: ModelKind) -> (u64, u64) {
+    if m.is_indexed() { return (0, 0) }
     let at = PACK_INDEX + (l.index() * 3 + kind.tag().to_u64()) * 16
     (std.bytes.load_u64_le(m.bytes, at), std.bytes.load_u64_le(m.bytes, at + 8))
 }
 
-/// The bytes of one model file, or `.None` when lingua-rs has no such model.
+/// The bytes of one model file, or `.None` for missing files and shared indexes.
 pub fn Models.file(m: Models, l: Language, kind: ModelKind) -> Option<[u8]> {
     let (at, len) = m.range(l, kind)
     if len == 0 { .None } else { .Some(m.bytes[at..at + len]) }
@@ -77,9 +85,10 @@ struct OpenModel { at: u64, len: u64, version: u64, root: u64 }
 /// The models one detector has opened.
 struct ModelTable { entries: Vec<Option<OpenModel>> }
 
-fn ModelTable.new() -> ModelTable { ModelTable { entries: Vec.filled(LANGUAGE_COUNT * 3, Option<OpenModel>.None) } }
+fn ModelTable.new() -> ModelTable { ModelTable { entries: [] } }
 
 fn ModelTable.load(mut t: ModelTable, m: Models, l: Language, kind: ModelKind) {
+    if t.entries.is_empty() { t.entries = Vec.filled(LANGUAGE_COUNT * 3, Option<OpenModel>.None) }
     let i = l.index() * 3 + kind.tag().to_u64()
     if m.open(l, kind) is .Some(f) {
         let (at, len) = m.range(l, kind)
@@ -92,6 +101,7 @@ fn ModelTable.load(mut t: ModelTable, m: Models, l: Language, kind: ModelKind) {
 /// The model from the table, or opened on demand when it hasn't been loaded.
 @inline
 fn ModelTable.find(t: ModelTable, m: Models, l: Language, kind: ModelKind) -> Option<fst.Fst> {
+    if t.entries.is_empty() { return m.open(l, kind) }
     match t.entries[l.index() * 3 + kind.tag().to_u64()] {
         .Some(o) => {
             // Callers can supply a different pack from the one used to build the detector.

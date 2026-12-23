@@ -85,6 +85,14 @@ pub fn DetectorBuilder.build(b: DetectorBuilder, models: Models) -> Detector {
 @overflow(wrap)
 priv fn touch_models(models: Models, languages: LanguageSet) -> u64 {
     let sum: u64 = 0
+    if models.is_indexed() {
+        let index = models.index(.Ngrams) ?? return 0
+        for bytes in [index.rows, index.keys.as_bytes()] {
+            let at: u64 = 0
+            while at < bytes.len() { sum += bytes[at].to_u64(); at += 4096 }
+        }
+        return sum
+    }
     for l in ALL_LANGUAGES {
         if !languages.has(l) { continue }
         let .Some(bytes) = models.file(l, .Ngrams) else { continue }

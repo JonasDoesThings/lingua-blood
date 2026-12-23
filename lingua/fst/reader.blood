@@ -389,19 +389,16 @@ pub fn Fst.get_longest_prefix(f: Fst, key: [u8]) -> Option<u64> {
 priv struct Prefix {
     addr: u64
     out: u64
-    best: f64
     length: u64
 }
 
-/// Score all one- to five-character prefixes in a single traversal. Shared prefixes
-/// occur consecutively in byte order, so only bytes past the LCP create new ngrams.
-/// Return the sum, the first-order sum and the number of known unigrams.
+/// Visit each distinct scalar-aligned prefix once in sorted UTF-8 windows of
+/// up to five characters. Missing keys still get a visit for score backoff.
+/// The callback receives the scalar count and exact value, and can stop early.
 @overflow(wrap)
-pub fn Fst.score_windows(f: Fst, text: [u8], spans: [lingua.Span], lcps: [u8]) -> (f64, f64, u32) {
-    let root = Prefix { addr: f.root, out: 0, best: 0.0, length: 0 }
+fn Fst.visit_windows(f: Fst, text: [u8], spans: [lingua.Span], lcps: [u8], visit: (u64, Option<u64>) -> bool) {
+    let root = Prefix { addr: f.root, out: 0, length: 0 }
     let path: [Prefix; 21] = [root; 21]
-    let sums: [f64; 6] = [0.0; 6]
-    let count: u32 = 0
     for i in 0..spans.len() {
         let key = spans[i].slice(text)
         let depth = lcps[i].to_u64()
@@ -415,15 +412,33 @@ pub fn Fst.score_windows(f: Fst, text: [u8], spans: [lingua.Span], lcps: [u8]) -
             depth += 1
             if depth == key.len() || (key[depth] & 0xc0) != 0x80 {
                 p.length += 1
-                if p.addr == EMPTY_ADDRESS || (p.addr != NO_STEP && (f.data[p.addr] & 0xc0) == 0x40) {
-                    let extra = if p.addr == EMPTY_ADDRESS { 0 } else { final_output_of(f.data, f.version, p.addr) }
-                    p.best = std.f64.from_bits(p.out + extra)
-                    if p.length == 1 { count += 1 }
-                }
-                sums[p.length] = sums[p.length] + p.best
+                let value: Option<u64> = if p.addr == EMPTY_ADDRESS { .Some(p.out) }
+                    else if p.addr != NO_STEP && (f.data[p.addr] & 0xc0) == 0x40 { .Some(p.out + final_output_of(f.data, f.version, p.addr)) }
+                    else { .None }
+                if !visit(p.length, value) { return }
             }
             path[depth] = p
         }
+    }
+}
+
+/// Score all one- to five-character prefixes in a single traversal. Shared prefixes
+/// occur consecutively in byte order, so only bytes past the LCP create new ngrams.
+/// Return the sum, the first-order sum and the number of known unigrams.
+@overflow(wrap)
+pub fn Fst.score_windows(f: Fst, text: [u8], spans: [lingua.Span], lcps: [u8]) -> (f64, f64, u32) {
+    let best: [f64; 6] = [0.0; 6]
+    let sums: [f64; 6] = [0.0; 6]
+    let count: u32 = 0
+    f.visit_windows(text, spans, lcps) { n, value =>
+        if value is .Some(bits) {
+            best[n] = std.f64.from_bits(bits)
+            if n == 1 { count += 1 }
+        } else {
+            best[n] = best[n - 1]
+        }
+        sums[n] = sums[n] + best[n]
+        true
     }
     let total: f64 = 0.0
     for sum in sums { if sum < 0.0 { total += sum } }

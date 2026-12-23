@@ -1,0 +1,195 @@
+/// Detection-only pack. Each kind has a single FST mapping an ngram to a row
+/// shared by all languages. The footer stores the start of each row region and
+/// its FST, so the converter can stream rows straight to disk.
+namespace lingua
+
+const INDEX_MAGIC: u64 = 0x3230_4155_474e_494cu64
+priv const FOOTER: u64 = 48
+
+pub fn Models.is_indexed(m: Models) -> bool { std.bytes.load_u64_le(m.bytes, 0) == INDEX_MAGIC }
+
+@derive(Copy)
+struct Index { keys: fst.Fst, rows: [u8] }
+
+fn Models.index(m: Models, kind: ModelKind) -> Index fails { ModelError } {
+    let bytes = m.bytes
+    if bytes.len() < PACK_INDEX + FOOTER { fail .Truncated }
+    let footer = bytes.len() - FOOTER
+    let at = footer + kind.tag().to_u64() * 16
+    let start = std.bytes.load_u64_le(bytes, at)
+    let keys_at = std.bytes.load_u64_le(bytes, at + 8)
+    let end = if at + 16 == bytes.len() { footer } else { std.bytes.load_u64_le(bytes, at + 16) }
+    if start < PACK_INDEX || start > keys_at || keys_at > end || end > footer { fail .Truncated }
+    let keys = fst.Fst.open(bytes[keys_at..end]) ?? fail .NotAPack
+    Index { keys, rows: bytes[start..keys_at] }
+}
+
+/// Convert a pack of original FST files to a shared index without changing any score bits.
+pub fn Models.write_index(m: Models, path: str) needs { std.sys.Fs } fails { std.sys.IoError, ModelError } {
+    if m.is_indexed() { fail .NotAPack }
+    let file = std.sys.AtomicFile.create(path, 384u32)?
+    try { m.write_sections(file)? } catch {
+        e => { std.sys.AtomicFile.abort(move file); fail e }
+    }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+priv fn Models.write_sections(m: Models, file: std.sys.AtomicFile) needs { std.sys.Fs } fails { std.sys.IoError, ModelError } {
+    let header = std.bytes.Bytes.new()
+    header.push_u64_le(INDEX_MAGIC)
+    header.push_u32_le(LANGUAGE_COUNT.to_u32())
+    header.push_u32_le(3)
+    file.write_all(header)?
+    let footer = std.bytes.Bytes.new()
+    let at = header.len()
+    for kind in ALL_MODEL_KINDS {
+        let (rows, keys) = m.merge_kind(kind, file)?
+        footer.push_u64_le(at)
+        footer.push_u64_le(at + rows)
+        at += rows + keys
+    }
+    file.write_all(footer)?
+}
+
+/// Merge the sorted cursors with a min-heap of language indices. Only the
+/// smallest cursor changes at each step, so it only needs to sift down.
+priv fn sift(mut heap: Vec<u64>, cursors: Vec<fst.Cursor>, start: u64) {
+    let i = start
+    while 2 * i + 1 < heap.len() {
+        let child = 2 * i + 1
+        if child + 1 < heap.len() && std.bytes.cmp(cursors[heap[child + 1]].key(), cursors[heap[child]].key()) == .Less { child += 1 }
+        if std.bytes.cmp(cursors[heap[child]].key(), cursors[heap[i]].key()) != .Less { break }
+        heap.swap(i, child)
+        i = child
+    }
+}
+
+priv fn Models.merge_kind(m: Models, kind: ModelKind, file: std.sys.AtomicFile) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, ModelError } {
+    let cursors: Vec<fst.Cursor> = []
+    let owners: Vec<Language> = []
+    let heap: Vec<u64> = []
+    for l in ALL_LANGUAGES {
+        if m.file(l, kind).is_none() { continue }
+        let f = m.open(l, kind) ?? fail .NotAPack
+        let c = f.cursor()
+        if !c.next(f) { continue }
+        heap.push(cursors.len())
+        owners.push(l)
+        cursors.push(move c)
+    }
+    let n = heap.len() / 2
+    while n > 0 { n -= 1; sift(mut heap, cursors, n) }
+    let builder = fst.Builder.new()
+    let rows = std.bytes.Bytes.new()
+    let written: u64 = 0
+    let masks: Map<(u64, u64), u64> = Map.new()
+    let key = std.bytes.Bytes.new()
+    while !heap.is_empty() {
+        key.clear()
+        key.push_bytes(cursors[heap[0]].key())
+        let offset = written + rows.len()
+        let members = LanguageSet.empty()
+        if kind == .Ngrams { rows.push_byte(0) }
+        while !heap.is_empty() && std.bytes.eq(cursors[heap[0]].key(), key) {
+            let i = heap[0]
+            let l = owners[i]
+            members.insert(l)
+            if kind == .Ngrams {
+                rows.push_byte(l.index().to_u8())
+                rows.push_u64_le(cursors[i].value())
+            }
+            let f = m.open(l, kind) ?? fail .NotAPack
+            if !cursors[i].next(f) {
+                heap.swap(0, heap.len() - 1)
+                let _ = heap.try_pop()
+            }
+            sift(mut heap, cursors, 0)
+        }
+        if kind == .Ngrams {
+            rows.set(offset - written, members.len().to_u8())
+        } else if masks.lookup((members.lo, members.hi)) is .Some(previous) {
+            offset = previous
+        } else {
+            masks.insert((members.lo, members.hi), offset)
+            rows.push_u64_le(members.lo)
+            rows.push_u64_le(members.hi)
+        }
+        builder.insert(key, offset) ?? fail .NotAPack
+        if rows.len() >= 65536 {
+            file.write_all(rows)?
+            written += rows.len()
+            rows.clear()
+        }
+    }
+    file.write_all(rows)?
+    let keys = builder.finish()
+    file.write_all(keys)?
+    (written + rows.len(), keys.len())
+}
+
+/// Each row starts with a count followed by (language byte, f64 bits) pairs.
+/// Inherit the parent's scores, then overwrite just the languages in the row.
+/// Summing each order separately preserves the per-language addition order.
+struct Scores {
+    sums: [[f64; 76]; 6]
+    counts: [u32; 76]
+}
+
+fn Scores.new() -> Scores { Scores { sums: [[0.0; 76]; 6], counts: [0; 76] } }
+
+/// Adjacent lanes are different languages, so vector addition never
+/// reassociates floating-point operations within a language.
+@inline(always)
+priv fn accumulate(mut sums: [f64; 76], row: [f64; 76]) {
+    for pair in 0..LANGUAGE_COUNT / 2 {
+        let i = pair * 2
+        let a = std.simd.f64x2.load_slice(sums, i)
+        let b = std.simd.f64x2.load_slice(row, i)
+        std.simd.f64x2.store_slice(a + b, mut sums, i)
+    }
+}
+
+fn Index.score(index: Index, text: [u8], spans: [Span], lcps: [u8], trigrams_only: bool, mut scores: Scores) {
+    let path: [[f64; 76]; 6] = [[0.0; 76]; 6]
+    let rows = index.rows
+    index.keys.visit_windows(text, spans, lcps) { n, value =>
+        path[n] = path[n - 1]
+        if value is .Some(at) {
+            let count = rows[at].to_u64()
+            let pos = at + 1
+            for _ in 0..count {
+                let l = rows[pos].to_u64()
+                path[n][l] = std.f64.from_bits(std.bytes.load_u64_le(rows, pos + 1))
+                if n == 1 { scores.counts[l] = scores.counts[l] + 1 }
+                pos += 9
+            }
+        }
+        if !trigrams_only || n == 3 {
+            accumulate(mut scores.sums[n], path[n])
+        }
+        true
+    }
+}
+
+fn Scores.result(s: Scores, l: Language, trigrams_only: bool) -> (f64, f64, u32) {
+    let i = l.index()
+    if trigrams_only { return (s.sums[3][i], s.sums[3][i], 0) }
+    let total: f64 = 0.0
+    for n in 1..=MAX_NGRAM_LENGTH { if s.sums[n][i] < 0.0 { total += s.sums[n][i] } }
+    (total, s.sums[1][i], s.counts[i])
+}
+
+/// Set models share a 76-bit membership mask for each distinct set of owners.
+fn Index.matches(index: Index, text: [u8], spans: [Span], lcps: [u8], languages: LanguageSet, unigrams: LanguageSet, bigrams: bool) -> LanguageSet {
+    let found = LanguageSet.empty()
+    index.keys.visit_windows(text, spans, lcps) { n, value =>
+        if value is .Some(at) && (n != 2 || bigrams) {
+            let mask = LanguageSet { lo: std.bytes.load_u64_le(index.rows, at), hi: std.bytes.load_u64_le(index.rows, at + 8) }
+            let hit = mask.intersect(if n == 1 { unigrams } else { languages })
+            found.lo = found.lo | hit.lo
+            found.hi = found.hi | hit.hi
+            found.len() < 2 && found != languages
+        } else { true }
+    }
+    found
+}

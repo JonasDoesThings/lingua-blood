@@ -1,0 +1,74 @@
+namespace lingua
+
+priv fn add_model(mut pack: std.bytes.Bytes, l: Language, kind: ModelKind, keys: [str], weight: f64) {
+    let builder = fst.Builder.new()
+    for i in 0..keys.len() {
+        let bits = if kind == .Ngrams { std.f64.to_bits(weight - i.to_f64()) } else { 0 }
+        assert (try builder.insert(keys[i], bits)).is_ok()
+    }
+    let file = builder.finish()
+    let entry = PACK_INDEX + (l.index() * 3 + kind.tag().to_u64()) * 16
+    pack.put_u64_le(entry, pack.len())
+    pack.put_u64_le(entry + 8, file.len())
+    pack.push_bytes(file)
+}
+
+test "shared rows preserve each language's prefix fallback and set membership" {
+    provide { std.sys.MemFs } {
+        let pack = pack_without_models()
+        add_model(mut pack, .English, .Ngrams, ["a", "abc", "abcdx", "abç", "é", "éä"], -1.0)
+        add_model(mut pack, .German, .Ngrams, ["a", "ab", "abcde", "é", "éå"], -2.0)
+        add_model(mut pack, .Zulu, .Ngrams, ["b", "é", "éæ"], -3.0)
+        add_model(mut pack, .English, .UniqueNgrams, ["ax", "xy"], 0.0)
+        add_model(mut pack, .Zulu, .UniqueNgrams, ["xy", "yz"], 0.0)
+        add_model(mut pack, .German, .MostCommonNgrams, ["a", "ab", "abc"], 0.0)
+        let raw = Models.from_bytes(pack)?
+        raw.write_index("test.bin")?
+        let bytes = std.sys.Fs.read("test.bin")?
+        let indexed = Models.from_bytes(bytes)?
+        assert indexed.is_indexed()
+        let builder = DetectorBuilder.from_languages([Language.English, Language.German, Language.Zulu])?
+        let german = DetectorBuilder.from_languages([Language.German])?
+        for b in [builder, builder.with_low_accuracy_mode(), german] {
+            let d = b.with_preloaded_language_models().build(indexed)
+            for text in ["abcde abcdx abç", "abcxyz bb axy axyb axyd", "éå éä éæ", "ax", "yz", "xy", "ax yz", "a", "ab", "abc", "abcdexyz".repeat(16)] {
+                assert d.compute_language_confidence_values(raw, text) == d.compute_language_confidence_values(indexed, text)
+            }
+            d.load_language_models(raw)
+            assert d.compute_language_confidence_values(raw, "abcde") == d.compute_language_confidence_values(indexed, "abcde")
+        }
+        let low = builder.with_low_accuracy_mode().build(indexed)
+        assert low.detect_language_of(indexed, "yz") == .Some(.Zulu)
+        assert low.detect_language_of(indexed, "xy") == .None
+        assert german.build(indexed).detect_language_of(indexed, "ab") == .None
+        assert german.build(indexed).detect_language_of(indexed, "abc") == .Some(.German)
+    }
+}
+
+test "shared indexes accept missing models and reject invalid section offsets" {
+    provide { std.sys.MemFs } {
+        let pack = pack_without_models()
+        let raw = Models.from_bytes(pack)?
+        raw.write_index("empty.bin")?
+        let bytes = std.sys.Fs.read("empty.bin")?
+        let indexed = Models.from_bytes(bytes)?
+        let d = DetectorBuilder.from_all_languages().build(indexed)
+        assert d.detect_language_of(indexed, "unknown") == .None
+        bytes[bytes.len() - 1] = 255
+        assert (try Models.from_bytes(bytes)).is_err()
+    }
+}
+
+test "each character can contribute at most one rule vote per language" {
+    let seen: Set<u32> = Set.new()
+    for rule in RULE_CHARACTERS {
+        let at: u64 = 0
+        while at < rule.len() {
+            let c = unicode.decode(rule, at)
+            assert c.value >= 128
+            assert seen.insert(c.value)
+            at += c.len
+        }
+    }
+    assert seen.len() >= CHARACTER_RULE_COUNT
+}

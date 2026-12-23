@@ -1,4 +1,5 @@
 /// lingua.cli pack <language-models dir> <models.bin>
+/// lingua.cli index <models.bin> <indexed.bin>
 /// lingua.cli detect <models.bin> <text>
 /// lingua.cli golden <models.bin> <texts.json> <out.jsonl> <high|low> [languages|all] [distance]
 /// lingua.cli bench <models.bin> <texts.json> <out.json> <high|low> <single|parallel> <warmup passes> <passes>
@@ -19,7 +20,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         try { run(std.os.args())?; 0 } catch {
             RebuildError { .. } => complain("model rebuild failed")
-            Usage { .. } => complain("usage: pack | detect | golden | bench (see cli/main.blood)")
+            Usage { .. } => complain("usage: pack | index | detect | golden | bench (see cli/main.blood)")
             std.sys.IoError { .. } => complain("cannot read or write a file")
             lingua.ModelError.NotAPack => complain("not a model pack")
             lingua.ModelError.WrongLanguageCount { .. } => complain("the pack was made for other languages")
@@ -64,6 +65,11 @@ fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, Rebui
         if !lingua.ModelFile.try_close(move file) { std.sys.Stdio.eprintln("could not unmap the model pack") }
     }
     let models = file.models()?
+    if (command == "index" || command == "unique" || command == "rebuild") && models.is_indexed() {
+        std.sys.Stdio.eprintln("this command needs the original files from 'pack'")
+        fail Usage { at: 1 }
+    }
+    if command == "index" { return models.write_index(arg(args, 2)?)? }
     if command == "detect" {
         let detector = lingua.DetectorBuilder.from_all_languages().with_hash_key(std.crypto.SipKey.random()?).build(models)
         for v in detector.compute_language_confidence_values(models, arg(args, 2)?) {

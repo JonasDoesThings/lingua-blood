@@ -9,7 +9,7 @@ export let LanguageDetectorBuilder;
 export let LanguageDetector;
 let started;
 
-/** Fetches the module and the models (290 MB) once; more calls return the same promise. */
+/** Fetches the module and the models once; more calls return the same promise. */
 export default function init({ wasm = new URL("./lingua.wasm", import.meta.url), models = new URL("./models.bin", import.meta.url) } = {}) {
   started ??= load(wasm, models).catch((error) => {
     started = undefined; // so that a failed download can be tried again
