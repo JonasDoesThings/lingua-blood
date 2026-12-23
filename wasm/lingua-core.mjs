@@ -50,8 +50,7 @@ export function attach(instance) {
   const input = new Scratch();
   const output = new Scratch();
 
-  /** `fillRandom` fills a `Uint8Array` with random bytes. */
-  function connect(models, fillRandom) {
+  function connect(models) {
     const error = wasm.lingua_check_models(models.at, models.size);
     if (error) throw new Error(`not a usable model pack for this version (error ${error}); create one with "lingua-cli pack"`);
 
@@ -92,7 +91,8 @@ export function attach(instance) {
     }
 
     const TOKEN = Symbol("internal");
-    const registry = new FinalizationRegistry((handle) => wasm.lingua_detector_free(handle));
+    const DETECTOR_STATE_BYTES = 74;
+    const registry = new FinalizationRegistry((statePtr) => wasm.blood_free(statePtr, DETECTOR_STATE_BYTES));
 
     /** Configures and creates a `LanguageDetector`. */
     class LanguageDetectorBuilder {
@@ -158,42 +158,43 @@ export function attach(instance) {
           if (i < 64) lo |= 1n << BigInt(i);
           else hi |= 1n << BigInt(i - 64);
         }
-        const key = output.reserve(16);
-        refresh();
-        fillRandom(bytes.subarray(key, key + 16));
-        const handle = wasm.lingua_detector_new(models.at, models.size, lo, hi, this.#distance, this.#isLowAccuracy ? 1 : 0, key, 16);
-        if (handle === 0n) throw new Error("the detector could not be built");
-        return new LanguageDetector(TOKEN, handle);
+        const statePtr = alloc(DETECTOR_STATE_BYTES);
+        const ok = wasm.lingua_detector_new(models.at, models.size, lo, hi, this.#distance, this.#isLowAccuracy ? 1 : 0, statePtr, DETECTOR_STATE_BYTES);
+        if (ok === 0) {
+          wasm.blood_free(statePtr, DETECTOR_STATE_BYTES);
+          throw new Error("the detector could not be built");
+        }
+        return new LanguageDetector(TOKEN, statePtr);
       }
     }
 
     /** Detects the language of text. */
     class LanguageDetector {
-      #handle;
+      #statePtr;
 
-      constructor(token, handle) {
+      constructor(token, statePtr) {
         if (token !== TOKEN) throw new TypeError("use LanguageDetectorBuilder to create a detector");
-        this.#handle = handle;
-        registry.register(this, handle, this);
+        this.#statePtr = statePtr;
+        registry.register(this, statePtr, this);
       }
 
       get #live() {
-        if (this.#handle === 0n) throw new Error("this detector has been freed");
-        return this.#handle;
+        if (this.#statePtr === 0) throw new Error("this detector has been freed");
+        return this.#statePtr;
       }
 
       /** Releases the detector's memory now instead of when it is garbage-collected. */
       free() {
-        if (this.#handle === 0n) return;
+        if (this.#statePtr === 0) return;
         registry.unregister(this);
-        wasm.lingua_detector_free(this.#handle);
-        this.#handle = 0n;
+        wasm.blood_free(this.#statePtr, DETECTOR_STATE_BYTES);
+        this.#statePtr = 0;
       }
 
       /** The most likely language, or `undefined` when it can't be told reliably. */
       detectLanguageOf(text) {
         const at = pass(text);
-        const found = wasm.lingua_detect(this.#live, models.at, models.size, at, inputLength);
+        const found = wasm.lingua_detect(this.#live, DETECTOR_STATE_BYTES, models.at, models.size, at, inputLength);
         return found < 0 ? undefined : names[found];
       }
 
@@ -201,7 +202,7 @@ export function attach(instance) {
       detectMultipleLanguagesOf(text) {
         const at = pass(text);
         const to = output.reserve((inputLength + 1) * 16);
-        const count = wasm.lingua_detect_multiple(this.#live, models.at, models.size, at, inputLength, to, output.size);
+        const count = wasm.lingua_detect_multiple(this.#live, DETECTOR_STATE_BYTES, models.at, models.size, at, inputLength, to, output.size);
         refresh();
         const sections = new Array(count);
         for (let i = 0, p = to; i < count; i++, p += 16) {
@@ -219,7 +220,7 @@ export function attach(instance) {
       computeLanguageConfidenceValues(text) {
         const at = pass(text);
         const to = output.reserve(MAX_LANGUAGES * 9);
-        const count = wasm.lingua_confidence_values(this.#live, models.at, models.size, at, inputLength, to, output.size);
+        const count = wasm.lingua_confidence_values(this.#live, DETECTOR_STATE_BYTES, models.at, models.size, at, inputLength, to, output.size);
         refresh();
         const values = new Array(count);
         for (let i = 0; i < count; i++) {
@@ -233,7 +234,7 @@ export function attach(instance) {
         const index = byName.get(asciiLower(language));
         if (index === undefined) throw `Language '${language}' is not supported`;
         const at = pass(text);
-        return wasm.lingua_confidence_of(this.#live, models.at, models.size, at, inputLength, index);
+        return wasm.lingua_confidence_of(this.#live, DETECTOR_STATE_BYTES, models.at, models.size, at, inputLength, index);
       }
     }
     if (Symbol.dispose) {

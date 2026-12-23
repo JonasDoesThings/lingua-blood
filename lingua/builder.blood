@@ -18,16 +18,17 @@ pub struct DetectorBuilder {
     priv minimum_relative_distance: f64
     priv is_every_language_model_preloaded: bool
     priv is_low_accuracy_mode_enabled: bool
-    priv hash_key: std.crypto.SipKey
 }
 
 pub fn DetectorBuilder.from_set(languages: LanguageSet) -> DetectorBuilder fails { BuilderError } {
-    if languages.is_empty() { fail .MissingLanguage }
-    DetectorBuilder.of(languages)
+    // Only the low 12 bits of hi name languages (indices 64 through 75).
+    let valid = LanguageSet { lo: languages.lo, hi: languages.hi & 0xfffu64 }
+    if valid.is_empty() { fail .MissingLanguage }
+    DetectorBuilder.of(valid)
 }
 
 priv fn DetectorBuilder.of(languages: LanguageSet) -> DetectorBuilder {
-    DetectorBuilder { languages, minimum_relative_distance: 0.0, is_every_language_model_preloaded: false, is_low_accuracy_mode_enabled: false, hash_key: std.crypto.SipKey.from_bytes([0u8; 16]) }
+    DetectorBuilder { languages, minimum_relative_distance: 0.0, is_every_language_model_preloaded: false, is_low_accuracy_mode_enabled: false }
 }
 
 pub fn DetectorBuilder.from_all_languages() -> DetectorBuilder { DetectorBuilder.of(Language.all()) }
@@ -73,13 +74,12 @@ pub fn DetectorBuilder.with_low_accuracy_mode(b: DetectorBuilder) -> DetectorBui
     DetectorBuilder { is_low_accuracy_mode_enabled: true, ..b }
 }
 
-/// Keys the hash table that finds repeated ngrams. Give it a random key when strangers write the
-/// text, so they can't prepare ngrams that all collide. The key never changes a result.
-pub fn DetectorBuilder.with_hash_key(b: DetectorBuilder, hash_key: std.crypto.SipKey) -> DetectorBuilder { DetectorBuilder { hash_key, ..b } }
+/// Does nothing: repeated ngrams are found by sorting, so there is no hash table left to key.
+pub fn DetectorBuilder.with_hash_key(b: DetectorBuilder, _hash_key: std.crypto.SipKey) -> DetectorBuilder { b }
 
 pub fn DetectorBuilder.build(b: DetectorBuilder, models: Models) -> Detector {
     if b.is_every_language_model_preloaded { let _ = touch_models(models).black_box() }
-    Detector.new(b.languages, b.minimum_relative_distance, b.is_low_accuracy_mode_enabled, b.hash_key)
+    Detector.new(b.languages, b.minimum_relative_distance, b.is_low_accuracy_mode_enabled)
 }
 
 @overflow(wrap)

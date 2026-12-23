@@ -10,14 +10,14 @@ Node.js 24.15.0. lingua-rs is built with `wasm-pack build --target nodejs`.
 
 | Texts | Engine | p50 | avg | p99 |
 |---|---|--:|--:|--:|
-| All three kinds | Blood port | 0.054 | 0.075 | 0.309 |
-| All three kinds | lingua-rs | 2.487 | 2.895 | 8.210 |
-| Subject lines | Blood port | 0.016 | 0.021 | 0.067 |
-| Subject lines | lingua-rs | 0.989 | 1.464 | 7.048 |
-| Tickets | Blood port | 0.053 | 0.060 | 0.163 |
-| Tickets | lingua-rs | 2.451 | 2.508 | 5.174 |
-| Emails | Blood port | 0.110 | 0.143 | 0.643 |
-| Emails | lingua-rs | 4.745 | 4.712 | 8.777 |
+| All three kinds | Blood port | 0.025 | 0.030 | 0.084 |
+| All three kinds | lingua-rs | 2.267 | 2.645 | 7.566 |
+| Subject lines | Blood port | 0.012 | 0.015 | 0.045 |
+| Subject lines | lingua-rs | 0.876 | 1.107 | 3.387 |
+| Tickets | Blood port | 0.024 | 0.027 | 0.065 |
+| Tickets | lingua-rs | 2.279 | 2.313 | 4.454 |
+| Emails | Blood port | 0.046 | 0.048 | 0.092 |
+| Emails | lingua-rs | 4.580 | 4.514 | 8.320 |
 
 ## WebAssembly in the browser
 
@@ -25,14 +25,14 @@ Chromium 161.0.8219.4, headless, driven by Playwright. lingua-rs is built with `
 
 | Texts | Engine | p50 | avg | p99 |
 |---|---|--:|--:|--:|
-| All three kinds | Blood port | 0.055 | 0.061 | 0.200 |
-| All three kinds | lingua-rs | 2.385 | 2.721 | 7.715 |
-| Subject lines | Blood port | 0.015 | 0.018 | 0.055 |
-| Subject lines | lingua-rs | 0.900 | 1.133 | 3.410 |
-| Tickets | Blood port | 0.055 | 0.059 | 0.145 |
-| Tickets | lingua-rs | 2.410 | 2.421 | 4.695 |
-| Emails | Blood port | 0.100 | 0.105 | 0.235 |
-| Emails | lingua-rs | 4.670 | 4.609 | 8.515 |
+| All three kinds | Blood port | 0.025 | 0.028 | 0.080 |
+| All three kinds | lingua-rs | 2.065 | 2.473 | 7.575 |
+| Subject lines | Blood port | 0.010 | 0.014 | 0.040 |
+| Subject lines | lingua-rs | 0.815 | 1.020 | 3.095 |
+| Tickets | Blood port | 0.025 | 0.025 | 0.055 |
+| Tickets | lingua-rs | 2.065 | 2.115 | 4.270 |
+| Emails | Blood port | 0.045 | 0.046 | 0.090 |
+| Emails | lingua-rs | 4.245 | 4.283 | 8.395 |
 
 ## Loading and memory in WebAssembly
 
@@ -40,11 +40,11 @@ Each value is the median of 18 runs. Node.js reads the files from the page cache
 
 | | Node.js, Blood port | Node.js, lingua-rs | Chromium, Blood port | Chromium, lingua-rs |
 |---|--:|--:|--:|--:|
-| Loading the module and models (ms) | 45 | 134 | 138 | 321 |
-| Building the detector (ms) | 0.77 | 2.53 | 0.50 | 2.09 |
-| First call (ms) | 2 | 42 | 2 | 28 |
-| RSS after the run (MB) | 336 | 671 | 534 | 702 |
-| Peak RSS (MB) | 336 | 944 | — | — |
+| Loading the module and models (ms) | 43 | 128 | 129 | 240 |
+| Building the detector (ms) | 0.51 | 2.10 | 0.36 | 1.92 |
+| First call (ms) | 2 | 39 | 2 | 25 |
+| RSS after the run (MB) | 329 | 673 | 540 | 713 |
+| Peak RSS (MB) | 329 | 935 | — | — |
 
 ## Native, one thread
 
@@ -52,14 +52,14 @@ Both are release builds for their compiler's default CPU. lingua-rs also gets fa
 
 | Texts | Engine | p50 | avg | p99 |
 |---|---|--:|--:|--:|
-| All three kinds | Blood port | 0.040 | 0.048 | 0.164 |
-| All three kinds | lingua-rs | 2.230 | 2.591 | 7.357 |
-| Subject lines | Blood port | 0.010 | 0.014 | 0.043 |
-| Subject lines | lingua-rs | 0.830 | 1.059 | 3.287 |
-| Tickets | Blood port | 0.039 | 0.044 | 0.100 |
-| Tickets | lingua-rs | 2.228 | 2.264 | 4.414 |
-| Emails | Blood port | 0.082 | 0.088 | 0.199 |
-| Emails | lingua-rs | 4.526 | 4.452 | 8.279 |
+| All three kinds | Blood port | 0.017 | 0.020 | 0.057 |
+| All three kinds | lingua-rs | 2.142 | 2.473 | 6.969 |
+| Subject lines | Blood port | 0.006 | 0.008 | 0.029 |
+| Subject lines | lingua-rs | 0.802 | 1.026 | 3.271 |
+| Tickets | Blood port | 0.017 | 0.018 | 0.037 |
+| Tickets | lingua-rs | 2.165 | 2.251 | 5.078 |
+| Emails | Blood port | 0.032 | 0.034 | 0.073 |
+| Emails | lingua-rs | 4.176 | 4.143 | 7.743 |
 
 ## Native, all CPUs
 
@@ -67,8 +67,8 @@ One sample is all 600 texts in one call of the parallel variant, with 8 threads.
 
 | Engine | p50 | avg | p99 |
 |---|--:|--:|--:|
-| Blood port | 4.60 | 4.70 | 5.60 |
-| lingua-rs | 252.63 | 262.85 | 346.36 |
+| Blood port | 1.99 | 2.00 | 2.30 |
+| lingua-rs | 242.87 | 259.41 | 446.95 |
 
 ## Native, low accuracy mode
 
@@ -76,8 +76,8 @@ One thread, all 600 texts.
 
 | Engine | p50 | avg | p99 |
 |---|--:|--:|--:|
-| Blood port | 0.035 | 0.047 | 0.199 |
-| lingua-rs | 2.303 | 2.832 | 10.579 |
+| Blood port | 0.016 | 0.018 | 0.067 |
+| lingua-rs | 2.188 | 2.708 | 10.370 |
 
 ## Why the port is faster
 

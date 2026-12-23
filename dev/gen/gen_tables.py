@@ -76,7 +76,9 @@ o.append("/// The scripts the rule engine tells apart, in the order it tries the
 o.append("@derive(Copy, Eq, Ord, Hash, Show)\n@repr(u8)\npub enum Alphabet {")
 o += [f"    {a}" for a in alphabets]
 o.append("}\n")
-arr = lambda n, ty, vals: f"pub const {n}: [{ty}; {len(vals)}] = [{', '.join(vals)}]\n"
+def arr(n, ty, vals):
+    vals = list(vals)
+    return f"pub const {n}: [{ty}; {len(vals)}] = [{', '.join(vals)}]\n"
 o.append(arr("ALL_LANGUAGES", "Language", [f"Language.{l}" for l in langs]))
 o.append(arr("ALL_ALPHABETS", "Alphabet", [f"Alphabet.{a}" for a in alphabets]))
 o.append(arr("ALL_ISO_CODES_639_1", "IsoCode639_1", [f"IsoCode639_1.{c}" for c in iso1]))
@@ -96,6 +98,32 @@ o.append(arr("RULE_CHARACTERS", "str", [f'"{c}"' for c, _ in rules]))
 o.append(f"pub const RULE_LANGUAGES: [LanguageSet; {len(rules)}] = [")
 o += [f"    {lset(n)}, // {c}: {', '.join(n)}" for c, n in rules]
 o.append("]")
+o.append("")
+o.append("/// The languages written in each alphabet.")
+o.append(arr("LANGUAGES_IN", "LanguageSet", [lset([l for l in langs if a in alpha_of[l]]) for a in alphabets]))
+# The same characters again, looked up by character: blocks of 64 up to the last one that means something.
+signs = {}
+for l, chars in unique.items():
+    for c in chars:
+        assert ord(c) not in signs, (c, "is in two unique sets")
+        signs[ord(c)] = idx[l] + 1
+for i, (chars, _) in enumerate(rules):
+    assert len(set(chars)) == len(chars) <= 8, chars
+    for place, c in enumerate(chars):
+        assert signs.get(ord(c), 0) < 128, (c, "is in two rules")
+        signs[ord(c)] = signs.get(ord(c), 0) | (i + 1) << 7 | place << 13
+assert len(langs) < 128 and len(rules) < 64
+sign_index, sign_blocks = [], [(0,) * 64]
+for start in range(0, max(signs) + 1, 64):
+    block = tuple(signs.get(c, 0) for c in range(start, start + 64))
+    if block not in sign_blocks: sign_blocks.append(block)
+    sign_index.append(sign_blocks.index(block))
+o.append("/// What a character says about its language, 0 for most: bits 0-6 the only language that uses it")
+o.append("/// + 1, bits 7-12 its place in `RULE_CHARACTERS` + 1, bits 13-15 its place in that string.")
+o.append("/// `SIGN_BLOCKS` picks a block of 64 characters, `SIGNS` holds the blocks.")
+o.append(f"pub const SIGNS_END: u32 = {len(sign_index) * 64}\n")
+o.append(arr("SIGN_BLOCKS", "u8", map(str, sign_index)))
+o.append(arr("SIGNS", "u16", [str(v) for b in sign_blocks for v in b]))
 # Blood has no conversion from an enum to its variant number, so spell it out.
 def tags(ty, variants):
     arms = [f"        .{v} => {i}" for i, v in enumerate(variants)]
@@ -161,6 +189,7 @@ lower = t["lower"]
 multi = [(c, l) for c, l in lower if len(l) > 1]
 assert [(c, l) for c, l in multi] == [[0x130, [0x69, 0x307]]] or multi == [(0x130, [0x69, 0x307])], multi
 single = [(c, l[0]) for c, l in lower if len(l) == 1]
+assert all(props[c] >> 14 & 1 for c, _ in single), "lowercase skips scalars without the cased property"
 print(f"{len(blocks)} blocks, stage1 {len(stage1)}, {len(single)} lowercase pairs", file=sys.stderr)
 def wrap(n, ty, vals):
     vals = [str(v) for v in vals]
@@ -174,6 +203,8 @@ o = [HEAD, "namespace lingua.unicode\n",
      f"pub const STAGE1_LEN: u32 = {len(stage1)}\n",
      f"pub const STAGE1_TAIL: u16 = {last}\n",
      wrap("STAGE1", "u16", stage1), wrap("STAGE2", "u16", [v for b in blocks for v in b]),
+     "/// The lowercase form of every scalar below U+0600, except U+0130.",
+     wrap("LOWER", "u16", [dict(single).get(c, c) for c in range(0x600)]),
      "/// Scalars that lowercase to another single scalar, sorted. U+0130 is the one exception.",
      wrap("LOWER_FROM", "u32", [c for c, _ in single]), wrap("LOWER_TO", "u32", [l for _, l in single])]
 (out / "unicode.blood").write_text("\n".join(o))

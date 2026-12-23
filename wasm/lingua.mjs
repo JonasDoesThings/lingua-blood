@@ -3,7 +3,6 @@
 // Importing this module compiles `lingua.wasm` and reads `models.bin` into WebAssembly memory,
 // synchronously, as `require("./pkg/lingua.js")` does. LINGUA_MODELS overrides the models' path.
 import fs from "node:fs";
-import { randomFillSync } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { attach } from "./lingua-core.mjs";
 
@@ -27,4 +26,4 @@ function readModels(path) {
 }
 
 const models = readModels(process.env.LINGUA_MODELS ?? fileURLToPath(new URL("./models.bin", import.meta.url)));
-export const { LanguageDetectorBuilder, LanguageDetector } = lingua.connect(models, randomFillSync);
+export const { LanguageDetectorBuilder, LanguageDetector } = lingua.connect(models);

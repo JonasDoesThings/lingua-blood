@@ -65,7 +65,7 @@ fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, Rebui
     }
     let models = file.models()?
     if command == "detect" {
-        let detector = lingua.DetectorBuilder.from_all_languages().with_hash_key(std.crypto.SipKey.random()?).build(models)
+        let detector = lingua.DetectorBuilder.from_all_languages().build(models)
         for v in detector.compute_language_confidence_values(models, arg(args, 2)?) {
             if v.value > 0.0 { std.sys.Stdio.write_out("${v.language.name()} ${v.value}\n")? }
         }
@@ -79,7 +79,7 @@ fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, Rebui
         let builder = if names == "all" { lingua.DetectorBuilder.from_all_languages() } else { lingua.DetectorBuilder.from_languages(parse_languages(names)?)? }
         if is_low { builder = builder.with_low_accuracy_mode() }
         if args.len() > 6 { builder = builder.with_minimum_relative_distance(std.num.parse_f64(args[6])?)? }
-        let detector = builder.with_preloaded_language_models().with_hash_key(std.crypto.SipKey.random()?).build(models)
+        let detector = builder.with_preloaded_language_models().build(models)
         let lines = std.tasks.par_map_dynamic(texts, 16) { text => golden(detector, models, text) }
         let out = std.bytes.Bytes.new()
         for l in lines { out.push_bytes(l); out.push_byte('\n') }
@@ -90,7 +90,7 @@ fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, Rebui
     let is_parallel = arg(args, 5)? == "parallel"
     let warmup = std.num.parse_u64(arg(args, 6)?) ?? 1
     let passes = std.num.parse_u64(arg(args, 7)?) ?? 1
-    bench(models, texts, out_path, is_low, is_parallel, warmup, passes, std.crypto.SipKey.random()?)?
+    bench(models, texts, out_path, is_low, is_parallel, warmup, passes)?
 }
 
 fn parse(s: str) -> u64 fails { Usage } { std.num.parse_u64(s) ?? fail Usage { at: 0 } }
@@ -146,11 +146,11 @@ fn golden(d: lingua.Detector, models: lingua.Models, text: str) -> std.bytes.Byt
 
 /// Times `compute_language_confidence_values`: per call when single-threaded, per pass over all
 /// texts when parallel. `sink` keeps the results alive and lets the harness compare both programs.
-priv fn bench(models: lingua.Models, texts: [str], out_path: str, is_low: bool, is_parallel: bool, warmup: u64, passes: u64, key: std.crypto.SipKey) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn bench(models: lingua.Models, texts: [str], out_path: str, is_low: bool, is_parallel: bool, warmup: u64, passes: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let builder = lingua.DetectorBuilder.from_all_languages().with_preloaded_language_models()
     if is_low { builder = builder.with_low_accuracy_mode() }
     let started = std.perf.now_ns()
-    let detector = builder.with_hash_key(key).build(models)
+    let detector = builder.build(models)
     let build_ns = std.perf.now_ns() - started
     let samples: Vec<u64> = Vec.with_capacity(passes * texts.len())
     let sink: f64 = 0.0

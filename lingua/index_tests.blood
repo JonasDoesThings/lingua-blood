@@ -48,26 +48,31 @@ fn small_source() -> ModelSource {
 
 const TEXTS: [str; 14] = ["abcde abcdx abç", "abcxyz bb axy axyb axyd", "éå éä éæ", "𐐀𐐀𐐀𐐀𐐀𐐀", "𐐀ab", "ax", "yz", "xy", "ax yz", "a", "ab", "abc", "z", "zz"]
 
+/// The windows of `text` and the lengths of the ngrams that `Index.score` looks up in them.
+fn windows_of(text: [u8], trigrams_only: bool) -> Windows {
+    if trigrams_only { Windows.of(text, find_words(text), 3, 3) } else { Windows.of(text, find_words(text), MAX_NGRAM_LENGTH, 1) }
+}
+
 test "shared scores match separate lookups in each language's own model" {
     let source = small_source()
     let pack = pack_of(source)
     let index = Models.from_bytes(pack.view_of())?.index(.Ngrams)?
     let key = std.crypto.SipKey.from_bytes([0u8; 16])
-    for text in TEXTS {
-        let words = find_words(text)
-        for trigrams_only in [false, true] {
-            let seen = SpanSet.new(key)
-            if trigrams_only { seen.collect(text, words, 3); seen.sort(text) } else { seen.collect_windows(text, words) }
-            let scores = Scores.new()
-            index.score(text, seen.as_slice(), seen.lcps_slice(), trigrams_only, mut scores)
+    // The other languages share a column, whatever they know.
+    let some = LanguageSet.of([Language.German, Language.Zulu, Language.Hindi])
+    for languages in [LanguageSet { lo: 0x3f_ffff_ffff, hi: 0 }, LanguageSet { lo: 0xffff_ffc0_0000_0000, hi: 0xfff }, some] {
+        for text in TEXTS { for trigrams_only in [false, true] {
+            let scores = Scores.new(languages)
+            index.score(windows_of(text, trigrams_only), trigrams_only, mut scores)
             for l in ALL_LANGUAGES {
+                if !languages.has(l) { continue }
                 let total: f64 = 0.0
                 let first: f64 = 0.0
                 let known: u32 = 0
                 if source.open(l, .Ngrams) is .Some(f) {
                     for n in 1..=MAX_NGRAM_LENGTH {
                         if trigrams_only && n != 3 { continue }
-                        for span in create_ngrams(text, words, n, key) {
+                        for span in create_ngrams(text, find_words(text), n, key) {
                             let .Some(score) = longest_prefix(f, span.slice(text)) else { continue }
                             total += score
                             if n == 1 { first += score; known += 1 }
@@ -76,7 +81,7 @@ test "shared scores match separate lookups in each language's own model" {
                 }
                 assert scores.result(l, trigrams_only) == (total, if trigrams_only { total } else { first }, known)
             }
-        }
+        } }
     }
 }
 
@@ -87,22 +92,132 @@ test "shared sets match separate lookups and the short ngram rules" {
     let key = std.crypto.SipKey.from_bytes([0u8; 16])
     for kind in [ModelKind.UniqueNgrams, ModelKind.MostCommonNgrams] { for text in TEXTS { for bigrams in [false, true] {
         let index = models.index(kind)?
-        let words = find_words(text)
-        let seen = SpanSet.new(key)
-        seen.collect_windows(text, words)
+        let windows = windows_of(text, false)
         // One language at a time, since `matches` stops as soon as two qualify.
         for l in ALL_LANGUAGES { for unigrams in [LanguageSet.empty(), LanguageSet.of([l])] {
             let expected = false
             if source.open(l, kind) is .Some(f) {
                 for n in 1..=MAX_NGRAM_LENGTH {
                     if n == 1 && unigrams.is_empty() || n == 2 && !bigrams { continue }
-                    for span in create_ngrams(text, words, n, key) { if f.contains(span.slice(text)) { expected = true } }
+                    for span in create_ngrams(text, find_words(text), n, key) { if f.contains(span.slice(text)) { expected = true } }
                 }
             }
-            let hits = index.matches(text, seen.as_slice(), seen.lcps_slice(), LanguageSet.of([l]), unigrams, bigrams)
-            assert hits.has(l) == expected
+            assert index.matches(windows, LanguageSet.of([l]), unigrams, bigrams).has(l) == expected
         } }
     } } }
+}
+
+/// The ngrams of up to `longest` characters that start a window, each once, in the order of the windows.
+fn ngrams_in<W: Window + std.Copy>(windows: [W], coding: Coding, longest: u64) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for i in 0..windows.len() {
+        let w = windows[i]
+        let from: u64 = if i == 0 { 0 } else { windows[i - 1].shared(w, coding) }
+        for n in from..longest {
+            if w.scalar(n, coding) == 0 { break }
+            out.push([w.scalar(j, coding) for j in 0..=n])
+        }
+    }
+    out
+}
+
+/// Letters of many scripts: some fit into few bits per character, others don't.
+const MORE_TEXTS: [str; 8] = ["the cat and the cattle", "straße über öl", "мама мыла раму", "ქართული ენა", "ngôn ngữ tiếng việt", "日本語 と 한국어 언어", "a𐐀b𐐀 zz", ""]
+
+test "sorted windows hold every ngram once, in the order of the bytes" {
+    let key = std.crypto.SipKey.from_bytes([0u8; 16])
+    for texts in [TEXTS[..], MORE_TEXTS[..]] { for text in texts { for size in [3u64, MAX_NGRAM_LENGTH] {
+        let words = find_words(text)
+        let expected: Vec<Vec<u8>> = []
+        for n in 1..=size { for span in create_ngrams(text, words, n, key) { expected.push(span.slice(text).to_vec()) } }
+        expected.sort_by() { a, b => std.bytes.cmp(a, b) }
+        // `of` stores the characters of most texts in few bits. Any text also fits the wide form.
+        let any = Windows.of(text, words, size, 1)
+        let wide = Windows.none()
+        wide.fill_wide(text, words, size, 1)
+        wide.wide.sort_unstable()
+        let found = if any.wide.is_empty() { ngrams_in<u64>(any.narrow, any.coding, size) } else { ngrams_in<Wide>(any.wide, any.coding, size) }
+        assert found == ngrams_in<Wide>(wide.wide, wide.coding, size)
+        assert found.len() == expected.len()
+        for i in 0..found.len() {
+            let bytes = std.bytes.Bytes.new()
+            for c in found[i] { bytes.push_scalar(c) }
+            assert std.bytes.eq(bytes.view_of(), expected[i])
+        }
+    } } }
+}
+
+/// At least `size` bytes of made-up words, the same on every run. Half of them come from a small
+/// stock, so that many ngrams repeat, and the other half are new. Without `spaces` it's one word.
+@overflow(wrap)
+fn long_text(letters: str, size: u64, spaces: bool) -> std.bytes.Bytes {
+    let alphabet: [u8] = letters
+    let choices: Vec<u32> = []
+    let at: u64 = 0
+    while at < alphabet.len() { let c = unicode.decode(alphabet, at); choices.push(c.value); at += c.len }
+    let out = std.bytes.Bytes.with_capacity(size + 64)
+    let words: u64 = 0
+    while out.len() < size {
+        words += 1
+        let state = (if words % 2 == 0 { words % 512 } else { words }) * 0x9e37_79b9_7f4a_7c15u64
+        for _ in 0..(1 + (state >> 60) % 9) {
+            state = state * 6364136223846793005u64 + 1442695040888963407u64
+            out.push_scalar(choices[(state >> 33) % choices.len()])
+        }
+        if spaces { out.push_byte(' ') }
+    }
+    out
+}
+
+/// Whether `found` holds the characters of each window in `sorted`, without the repeated ones.
+fn is_deduplicated<W: Window + std.Copy>(found: [W], coding: Coding, sorted: [Wide]) -> bool {
+    let n: u64 = 0
+    for i in 0..sorted.len() {
+        if i > 0 && sorted[i] == sorted[i - 1] { continue }
+        if n == found.len() { return false }
+        for k in 0..MAX_NGRAM_LENGTH { if found[n].scalar(k, coding) != sorted[i].scalar(k, coding) { return false } }
+        n += 1
+    }
+    n == found.len()
+}
+
+test "texts far above 64 KB keep every window once" {
+    // Letters that fit into few bits per character, and letters that don't.
+    for letters in ["abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyzạảấầẩẫ𐐨𐐩𐐪𐐫"] { for spaces in [true, false] {
+        let bytes = long_text(letters, CHUNK_THRESHOLD * 12, spaces)
+        let text: [u8] = bytes.view_of()
+        let words = find_words(text)
+        assert (words.len() == 1) == !spaces
+        for (size, least) in [(3u64, 3u64), (MAX_NGRAM_LENGTH, 1u64)] {
+            let found = Windows.of(text, words, size, least)
+            // The same windows without chunks. The wide form fits any text.
+            let all = Windows.none()
+            all.fill_wide(text, words, size, least)
+            all.wide.sort_unstable()
+            assert found.wide.is_empty() == (letters.len() == 26)
+            assert if found.wide.is_empty() { is_deduplicated<u64>(found.narrow, found.coding, all.wide) } else { is_deduplicated<Wide>(found.wide, found.coding, all.wide) }
+            // Enough windows for several chunks. With five characters, one chunk can't hold the distinct ones.
+            assert all.wide.len() > CHUNK_THRESHOLD * 3
+            assert size == 3 || found.narrow.len() + found.wide.len() > CHUNK_THRESHOLD
+        }
+    } }
+}
+
+test "raw language sets keep the last language and ignore unused bits" {
+    let pack = pack_of(small_source())
+    let models = Models.from_bytes(pack.view_of())?
+    let d = DetectorBuilder.from_set(LanguageSet { lo: 1, hi: 0x8000_0000_0000_1800u64 })?.build(models)
+    let values = d.compute_language_confidence_values(models, "")
+    assert values.len() == 2
+    assert values[0].language == ALL_LANGUAGES[0]
+    assert values[1].language == ALL_LANGUAGES[75]
+}
+
+test "raw language sets with only unused bits are empty" {
+    assert (try {
+        let _ = DetectorBuilder.from_set(LanguageSet { lo: 0, hi: 0x1000 })?
+        false
+    } catch { BuilderError.MissingLanguage => true, BuilderError.MinimumRelativeDistance => false })
 }
 
 test "unique and common ngrams decide before the scores do" {
@@ -145,4 +260,26 @@ test "each character can contribute at most one rule vote per language" {
         }
     }
     assert seen.len() >= CHARACTER_RULE_COUNT
+}
+
+test "the tables for single characters say what the lists of characters say" {
+    let languages: [u8; 0x3000] = [0; 0x3000]
+    let rules: [u8; 0x3000] = [0; 0x3000]
+    for l in ALL_LANGUAGES {
+        let text: [u8] = l.unique_characters()
+        let at: u64 = 0
+        while at < text.len() { let c = unicode.decode(text, at); languages[c.value.to_u64()] = l.tag() + 1; at += c.len }
+    }
+    for rule in 0..RULE_CHARACTERS.len() {
+        let text: [u8] = RULE_CHARACTERS[rule]
+        let at: u64 = 0
+        while at < text.len() { let c = unicode.decode(text, at); rules[c.value.to_u64()] = rule.to_u8() + 1; at += c.len }
+    }
+    for c in 0..0x3000u32 {
+        assert sign_of(c) & 127 == languages[c.to_u64()].to_u64()
+        assert (sign_of(c) >> 7) & 63 == rules[c.to_u64()].to_u64()
+    }
+    for l in ALL_LANGUAGES { for alphabet in ALL_ALPHABETS {
+        assert LANGUAGES_IN[alphabet.tag().to_u64()].has(l) == l.uses(alphabet)
+    } }
 }

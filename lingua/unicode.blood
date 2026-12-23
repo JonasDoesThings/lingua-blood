@@ -41,6 +41,14 @@ pub fn step_back(s: [u8], at: u64) -> u64 {
     i
 }
 
+/// Decodes the scalar that ends before `at`.
+@inline(always)
+@overflow(wrap)
+pub fn decode_before(s: [u8], at: u64) -> Scalar {
+    let a = s[at - 1].to_u32()
+    if a < 0x80 { Scalar { value: a, len: 1 } } else { decode(s, step_back(s, at)) }
+}
+
 /// The property word of a scalar; see `STAGE1` for its layout.
 @inline(always)
 @overflow(wrap)
@@ -51,6 +59,8 @@ pub fn properties(c: u32) -> u16 {
 
 /// Lowercases one scalar, except U+0130 and the final sigma rule, which `lowercase` handles.
 priv fn lower_scalar(c: u32) -> u32 {
+    if c < LOWER.len() { return LOWER[c.to_u64()].to_u32() }
+    if properties(c) & CASED == 0 { return c }
     let lo: u64 = 0
     let hi: u64 = LOWER_FROM.len()
     while lo < hi {
@@ -60,7 +70,7 @@ priv fn lower_scalar(c: u32) -> u32 {
     if lo < LOWER_FROM.len() && LOWER_FROM[lo] == c { LOWER_TO[lo] } else { c }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn push_scalar(mut out: std.bytes.Bytes, c: u32) {
     if c < 0x80 { out.push_byte(c.to_u8()) }
@@ -87,6 +97,14 @@ pub fn lowercase(text: [u8], mut out: std.bytes.Bytes) {
     while i < n {
         let b = text[i]
         if b < 0x80 {
+            if i + 16 <= n {
+                let v = std.simd.u8x16.load(text, i)
+                if (v >= 0x80u8).bitmask() == 0 {
+                    out.push_bytes(std.simd.u8x16.to_array(std.simd.u8x16.to_ascii_lower(v)))
+                    i += 16
+                    continue
+                }
+            }
             out.push_byte(std.text.ascii_lower(b))
             i += 1
             continue

@@ -21,69 +21,166 @@ fn Models.index(m: Models, kind: ModelKind) -> Index fails { ModelError } {
     Index { keys, rows: bytes[start..keys_at] }
 }
 
-/// Each row starts with a count followed by (language byte, f64 bits) pairs.
-/// Inherit the parent's scores, then overwrite just the languages in the row.
-/// Summing each order separately preserves the per-language addition order.
+/// Columns per ngram length, one of them for the languages that don't count.
+priv const COLUMNS: u64 = 64
+priv const SPARE: u64 = 63
+/// Eight lengths, so that a masked index needs no bounds check.
+priv const CELLS: u64 = 512
+
+/// Sums the scores of up to 63 languages per ngram length. Each of them has a column. The others
+/// share the spare one, so languages that the rules have ruled out cost next to nothing.
 struct Scores {
-    sums: [[f64; 76]; 6]
-    counts: [u32; 76]
+    /// The column for each language number in a row.
+    column: [u8; 256]
+    languages: u64
+    sums: [f64; 512]
+    /// How many single characters each language knows.
+    counts: [u32; 64]
 }
 
-fn Scores.new() -> Scores { Scores { sums: [[0.0; 76]; 6], counts: [0; 76] } }
-
-/// Adjacent lanes are different languages, so vector addition never
-/// reassociates floating-point operations within a language.
-@inline(always)
-priv fn accumulate(mut sums: [f64; 76], row: [f64; 76]) {
-    for pair in 0..LANGUAGE_COUNT / 2 {
-        let i = pair * 2
-        let a = std.simd.f64x2.load_slice(sums, i)
-        let b = std.simd.f64x2.load_slice(row, i)
-        std.simd.f64x2.store_slice(a + b, mut sums, i)
+fn Scores.new(languages: LanguageSet) -> Scores requires languages.len() <= SPARE {
+    let s = Scores { column: [SPARE.to_u8(); 256], languages: languages.len(), sums: [0.0; 512], counts: [0; 64] }
+    let n: u8 = 0
+    for l in ALL_LANGUAGES {
+        if !languages.has(l) { continue }
+        s.column[l.index()] = n
+        n += 1
     }
+    s
 }
 
-fn Index.score(index: Index, text: [u8], spans: [Span], lcps: [u8], trigrams_only: bool, mut scores: Scores) {
-    let path: [[f64; 76]; 6] = [[0.0; 76]; 6]
+/// The total, the sum for single characters and how many of them the language knows.
+fn Scores.result(s: Scores, l: Language, trigrams_only: bool) -> (f64, f64, u32) {
+    let i = s.column[l.index()].to_u64()
+    if trigrams_only { return (s.sums[3 * COLUMNS + i], s.sums[3 * COLUMNS + i], 0) }
+    let total: f64 = 0.0
+    for n in 1..=MAX_NGRAM_LENGTH { if s.sums[n * COLUMNS + i] < 0.0 { total += s.sums[n * COLUMNS + i] } }
+    (total, s.sums[COLUMNS + i], s.counts[i])
+}
+
+fn Index.score(index: Index, windows: Windows, trigrams_only: bool, mut scores: Scores) {
+    if windows.wide.is_empty() { index.score_all<u64>(windows.narrow, windows.coding, trigrams_only, mut scores) }
+    else { index.score_all<Wide>(windows.wide, windows.coding, trigrams_only, mut scores) }
+}
+
+/// Reads the row at `at`: a count, then a language number and the bits of an `f64` per language.
+/// Adds the scores to the sums or keeps them in `kept`, which both have `COLUMNS` cells per length.
+/// Returns a bit for each column that had a score. When `sparse` is true and the row holds many
+/// inactive languages, skips `SPARE` entries to avoid serializing on `sums[first + SPARE]`.
+@inline(always)
+@overflow(wrap)
+priv fn read_row(rows: [u8], at: u64, column: [u8; 256], first: u64, sparse: bool, max_dense: u64, adds: bool, mut sums: [f64; 512], keeps: bool, mut kept: [f64; 512]) -> u64 {
+    let count = rows[at].to_u64()
+    let row = rows[at + 1..at + 1 + count * 9]
+    let known: u64 = 0
+    let pos: u64 = 0
+    if sparse && count > max_dense {
+        while pos < row.len() {
+            let c = column[row[pos].to_u64()].to_u64()
+            if c != SPARE {
+                let cell = (first + c) & (CELLS - 1)
+                let score = std.f64.from_bits(std.bytes.load_u64_le(row, pos + 1))
+                if adds { sums[cell] = sums[cell] + score }
+                if keeps { kept[cell] = score }
+                known = known | (1u64 << c)
+            }
+            pos += 9
+        }
+    } else {
+        while pos < row.len() {
+            let c = column[row[pos].to_u64()].to_u64()
+            let cell = (first + c) & (CELLS - 1)
+            let score = std.f64.from_bits(std.bytes.load_u64_le(row, pos + 1))
+            if adds { sums[cell] = sums[cell] + score }
+            if keeps { kept[cell] = score }
+            known = known | (1u64 << c)
+            pos += 9
+        }
+    }
+    known
+}
+
+/// A language that doesn't know an ngram counts the longest beginning it knows. Most languages know
+/// a common ngram. So its own row goes straight to the sums, and only for missing languages the
+/// shorter ngrams' scores are looked up. With trigrams only, most of the shorter rows are never read.
+/// Every length has its own sums, which keeps the order of the additions per language.
+@overflow(wrap)
+priv fn Index.score_all<W: Window + std.Copy>(index: Index, windows: [W], coding: Coding, trigrams_only: bool, mut scores: Scores) {
     let rows = index.rows
-    index.keys.visit_windows(text, spans, lcps) { n, value =>
-        path[n] = path[n - 1]
-        if value is .Some(at) {
-            let count = rows[at].to_u64()
-            let pos = at + 1
-            for _ in 0..count {
-                let l = rows[pos].to_u64()
-                path[n][l] = std.f64.from_bits(std.bytes.load_u64_le(rows, pos + 1))
-                if n == 1 { scores.counts[l] = scores.counts[l] + 1 }
-                pos += 9
+    let languages = (1u64 << scores.languages) - 1
+    let sparse = scores.languages <= 12
+    let max_dense = scores.languages * 2
+    let longest: u64 = if trigrams_only { 3 } else { MAX_NGRAM_LENGTH }
+    // For the current ngram of each length: the row if it hasn't been read, else its scores and columns.
+    let unread: [u64; 8] = [fst.ABSENT; 8]
+    let kept: [f64; 512] = [0.0; 512]
+    let known: [u64; 8] = [0; 8]
+    let found = index.keys.find_ngrams<W>(windows, coding, if trigrams_only { 3 } else { 1 }, longest)
+    // Touch the rows once, so that the CPU fetches them from memory together instead of one by one.
+    let sum: u64 = 0
+    for i in 0..found.shared.len() {
+        for n in (if trigrams_only { 2u64 } else { 0u64 })..longest {
+            let at = found.values[i * 8 + n]
+            if at < rows.len() { sum += rows[at].to_u64() }
+            if at + 256 < rows.len() { sum += rows[at + 256].to_u64() }
+        }
+    }
+    let _ = sum.black_box()
+    for i in 0..found.shared.len() { for m in found.shared[i].to_u64()..longest {
+        let n = m + 1
+        let row = found.values[i * 8 + m]
+        if row == fst.ENDED { break }
+        known[n & 7] = 0
+        if trigrams_only && n < 3 {
+            unread[n & 7] = row
+        } else {
+            let first = n * COLUMNS
+            if row != fst.ABSENT {
+                known[n & 7] = if n == longest { read_row(rows, row, scores.column, first, sparse, max_dense, true, mut scores.sums, false, mut kept) }
+                    else { read_row(rows, row, scores.column, first, sparse, max_dense, true, mut scores.sums, true, mut kept) }
+            }
+            if n == 1 {
+                for c in 0..scores.languages { scores.counts[c & 63] = scores.counts[c & 63] + ((known[1] >> c) & 1).to_u32() }
+            }
+            let missing = languages & ~known[n & 7]
+            let k = n - 1
+            while missing != 0 && k > 0 {
+                if unread[k & 7] != fst.ABSENT {
+                    known[k & 7] = read_row(rows, unread[k & 7], scores.column, k * COLUMNS, sparse, max_dense, false, mut scores.sums, true, mut kept)
+                    unread[k & 7] = fst.ABSENT
+                }
+                let here = missing & known[k & 7]
+                missing = missing & ~here
+                while here != 0 {
+                    let c = here.trailing_zeros()
+                    here = here & (here - 1)
+                    let cell = (first + c) & (CELLS - 1)
+                    scores.sums[cell] = scores.sums[cell] + kept[(k * COLUMNS + c) & (CELLS - 1)]
+                }
+                k -= 1
             }
         }
-        if !trigrams_only || n == 3 {
-            accumulate(mut scores.sums[n], path[n])
-        }
-        true
-    }
+    } }
 }
 
-fn Scores.result(s: Scores, l: Language, trigrams_only: bool) -> (f64, f64, u32) {
-    let i = l.index()
-    if trigrams_only { return (s.sums[3][i], s.sums[3][i], 0) }
-    let total: f64 = 0.0
-    for n in 1..=MAX_NGRAM_LENGTH { if s.sums[n][i] < 0.0 { total += s.sums[n][i] } }
-    (total, s.sums[1][i], s.counts[i])
+/// The languages that know one of the ngrams, at most until there are two. There is a row for each
+/// distinct `LanguageSet`. `unigrams` are the languages that single characters may point to.
+fn Index.matches(index: Index, windows: Windows, languages: LanguageSet, unigrams: LanguageSet, bigrams: bool) -> LanguageSet {
+    if windows.wide.is_empty() { index.matches_any<u64>(windows.narrow, windows.coding, languages, unigrams, bigrams) }
+    else { index.matches_any<Wide>(windows.wide, windows.coding, languages, unigrams, bigrams) }
 }
 
-/// Set models share a 76-bit membership mask for each distinct set of owners.
-fn Index.matches(index: Index, text: [u8], spans: [Span], lcps: [u8], languages: LanguageSet, unigrams: LanguageSet, bigrams: bool) -> LanguageSet {
-    let found = LanguageSet.empty()
-    index.keys.visit_windows(text, spans, lcps) { n, value =>
-        if value is .Some(at) && (n != 2 || bigrams) {
+@overflow(wrap)
+priv fn Index.matches_any<W: Window>(index: Index, windows: [W], coding: Coding, languages: LanguageSet, unigrams: LanguageSet, bigrams: bool) -> LanguageSet {
+    let known = LanguageSet.empty()
+    index.keys.visit_known<W>(windows, coding) { n, at =>
+        if n == 2 && !bigrams { true } else {
             let mask = LanguageSet { lo: std.bytes.load_u64_le(index.rows, at), hi: std.bytes.load_u64_le(index.rows, at + 8) }
             let hit = mask.intersect(if n == 1 { unigrams } else { languages })
-            found.lo = found.lo | hit.lo
-            found.hi = found.hi | hit.hi
-            found.len() < 2 && found != languages
-        } else { true }
+            known.lo = known.lo | hit.lo
+            known.hi = known.hi | hit.hi
+            known.len() < 2 && known != languages
+        }
     }
-    found
+    known
 }
