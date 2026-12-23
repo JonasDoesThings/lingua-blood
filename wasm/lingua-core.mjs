@@ -38,9 +38,11 @@ export function attach(instance) {
     reserve(size) {
       if (size > this.size) {
         if (this.at) wasm.blood_free(this.at, this.size);
-        this.size = Math.max(size, this.size * 2, 1024);
+        const next = Math.max(size, this.size * 2, 1024);
         this.at = 0;
-        this.at = alloc(this.size);
+        this.size = 0;
+        this.at = alloc(next);
+        this.size = next;
       }
       return this.at;
     }

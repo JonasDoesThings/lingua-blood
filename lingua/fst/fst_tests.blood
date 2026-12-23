@@ -43,4 +43,26 @@ test "damaged files are refused" {
     file.set(12, 99)
     let f = Fst.open(file.view_of())?
     assert !f.verify()
+    let bad = build(["a", "b"])
+    let root_at = bad.len() - 12
+    bad.set(root_at, (bad.len() - 1).to_u8())
+    assert (try { Fst.open(bad.view_of())?; false } catch { FormatError.Size { .. } => true, FormatError.TooShort { .. } | FormatError.Version { .. } => false })
+}
+
+test "empty fst and longest prefix lookup" {
+    let empty = build([])
+    let fe = Fst.open(empty.view_of())?
+    assert fe.len() == 0
+    assert fe.get("a") == .None
+    assert !fe.contains("a")
+
+    let keys = ["a", "ab", "abcd", "ä", "äb"]
+    let file = build(keys)
+    let f = Fst.open(file.view_of())?
+    assert f.get_longest_prefix("abc") == f.get("ab")
+    assert f.get_longest_prefix("abcde") == f.get("abcd")
+    assert f.get_longest_prefix("az") == f.get("a")
+    assert f.get_longest_prefix("z") == .None
+    assert f.get_longest_prefix("äbc") == f.get("äb")
+    assert f.get_longest_prefix("äx") == f.get("ä")
 }

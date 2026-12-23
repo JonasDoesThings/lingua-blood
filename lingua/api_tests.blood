@@ -44,7 +44,7 @@ test "text without words has no language" {
 
 test "damaged model packs are refused" {
     let pack = pack_without_models()
-    assert (try { Models.from_bytes(pack.view_of()[0..100])?; false } catch { ModelError.NotAPack => true, _ => false })
+    assert (try { Models.from_bytes(pack.view_of()[0..100])?; false } catch { ModelError.NotAPack => true, ModelError.WrongLanguageCount { .. } | ModelError.Truncated => false })
     pack.set(16, 255); pack.set(23, 255)
-    assert (try { Models.from_bytes(pack.view_of())?; false } catch { ModelError.Truncated => true, _ => false })
+    assert (try { Models.from_bytes(pack.view_of())?; false } catch { ModelError.Truncated => true, ModelError.NotAPack | ModelError.WrongLanguageCount { .. } => false })
 }

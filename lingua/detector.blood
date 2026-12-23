@@ -23,7 +23,7 @@ pub struct Detector {
     priv minimum_relative_distance: f64
     priv is_low_accuracy_mode_enabled: bool
     priv is_built_from_one_language: bool
-    priv languages_with_unique_characters: LanguageSet
+    priv unique_char_languages: Vec<Language>
     priv languages_with_single_unique_script: LanguageSet
     priv single_language_alphabets: Vec<AlphabetOwner>
     priv models: ModelTable
@@ -31,8 +31,8 @@ pub struct Detector {
 }
 
 fn Detector.new(models: Models, languages: LanguageSet, minimum_relative_distance: f64, is_low_accuracy_mode_enabled: bool, hash_key: std.crypto.SipKey) -> Detector {
-    let with_unique = LanguageSet.empty()
-    for l in ALL_LANGUAGES { if languages.has(l) && !l.unique_characters().is_empty() { with_unique.insert(l) } }
+    let unique_char_languages: Vec<Language> = []
+    for l in ALL_LANGUAGES { if languages.has(l) && !l.unique_characters().is_empty() { unique_char_languages.push(l) } }
     let alphabets: Vec<AlphabetOwner> = []
     for alphabet in ALL_ALPHABETS {
         if alphabet.single_language() is .Some(language) && languages.has(language) {
@@ -44,7 +44,7 @@ fn Detector.new(models: Models, languages: LanguageSet, minimum_relative_distanc
         minimum_relative_distance
         is_low_accuracy_mode_enabled
         is_built_from_one_language: languages.len() == 1
-        languages_with_unique_characters: with_unique
+        unique_char_languages
         languages_with_single_unique_script: Language.all_with_single_unique_script()
         single_language_alphabets: alphabets
         models: ModelTable.new()
@@ -78,8 +78,20 @@ pub fn Detector.detect_language_of(d: Detector, models: Models, text: str) -> Op
     d.detect_language_from(models, text, d.languages)
 }
 
+/// Same as `detect_language_of`, borrowing validated UTF-8 bytes without copying.
+pub fn Detector.detect_language_of_utf8(d: Detector, models: Models, text: [u8]) -> Option<Language> fails { std.Malformed } {
+    std.bytes.validate_utf8(text)?
+    d.detect_language_from(models, text, d.languages)
+}
+
 /// Splits mixed-language text into sections of one language each.
 pub fn Detector.detect_multiple_languages_of(d: Detector, models: Models, text: str) -> Vec<DetectionResult> {
+    d.detect_sections(models, text)
+}
+
+/// Same as `detect_multiple_languages_of`, borrowing validated UTF-8 bytes without copying.
+pub fn Detector.detect_multiple_languages_of_utf8(d: Detector, models: Models, text: [u8]) -> Vec<DetectionResult> fails { std.Malformed } {
+    std.bytes.validate_utf8(text)?
     d.detect_sections(models, text)
 }
 
@@ -89,9 +101,24 @@ pub fn Detector.compute_language_confidence_values(d: Detector, models: Models, 
     d.confidence_values(models, text, d.languages)
 }
 
+/// Same as `compute_language_confidence_values`, borrowing validated UTF-8 bytes without copying.
+pub fn Detector.compute_language_confidence_values_utf8(d: Detector, models: Models, text: [u8]) -> Vec<ConfidenceValue> fails { std.Malformed } {
+    std.bytes.validate_utf8(text)?
+    d.confidence_values(models, text, d.languages)
+}
+
 /// The confidence for one language, 0.0 when the detector doesn't know it.
 pub fn Detector.compute_language_confidence(d: Detector, models: Models, text: str, language: Language) -> f64 {
+    if !d.languages.has(language) { return 0.0 }
     for v in d.compute_language_confidence_values(models, text) { if v.language == language { return v.value } }
+    0.0
+}
+
+/// Same as `compute_language_confidence`, borrowing validated UTF-8 bytes without copying.
+pub fn Detector.compute_language_confidence_utf8(d: Detector, models: Models, text: [u8], language: Language) -> f64 fails { std.Malformed } {
+    std.bytes.validate_utf8(text)?
+    if !d.languages.has(language) { return 0.0 }
+    for v in d.confidence_values(models, text, d.languages) { if v.language == language { return v.value } }
     0.0
 }
 
@@ -125,28 +152,29 @@ priv fn Detector.detect_language_from(d: Detector, models: Models, text: [u8], l
 }
 
 priv fn Detector.confidence_values(d: Detector, models: Models, text: [u8], languages: LanguageSet) -> Vec<ConfidenceValue> {
-    let values = [ConfidenceValue { language: l, value: 0.0 } for l in ALL_LANGUAGES if languages.has(l)]
+    let values: Vec<ConfidenceValue> = Vec.with_capacity(languages.len())
+    for l in ALL_LANGUAGES { if languages.has(l) { values.push(ConfidenceValue { language: l, value: 0.0 }) } }
     let (from, to) = unicode.trimmed(text)
-    let lowered = std.bytes.Bytes.new()
+    let lowered = std.bytes.Bytes.with_capacity(to - from)
     unicode.lowercase(text[from..to], mut lowered)
-    let text: [u8] = lowered.view_of()
-    let words = find_words(text)
+    let lowered_text: [u8] = lowered.view_of()
+    let words = find_words(lowered_text)
     if words.is_empty() { return values }
 
     if d.is_built_from_one_language || d.is_low_accuracy_mode_enabled {
-        if d.detect_with_unique_and_common_ngrams(models, text, words) is .Some(language) { return only(move values, language) }
+        if d.detect_with_unique_and_common_ngrams(models, lowered_text, words) is .Some(language) { return only(move values, language) }
     }
-    if d.detect_with_rules(text, words, languages) is .Some(language) { return only(move values, language) }
+    if d.detect_with_rules(lowered_text, words, languages) is .Some(language) { return only(move values, language) }
     if d.is_built_from_one_language { return values }
 
-    let filtered = d.filter_by_rules(text, words, languages)
+    let filtered = d.filter_by_rules(lowered_text, words, languages)
     if filtered.len() == 1 {
         let .Some(language) = filtered.first() else { return values }
         return only(move values, language)
     }
 
     let characters: u64 = 0
-    for w in words { characters += unicode.count(w.slice(text)) }
+    for w in words { characters += unicode.count(w.slice(lowered_text)) }
     if d.is_low_accuracy_mode_enabled && characters < 3 { return values }
 
     let trigrams_only = characters >= 120 || d.is_low_accuracy_mode_enabled
@@ -158,16 +186,43 @@ priv fn Detector.confidence_values(d: Detector, models: Models, text: [u8], lang
     let sums: [f64; 76] = [0.0; 76]
     let first_length: [f64; 76] = [0.0; 76]
     let unigram_counts: [u32; 76] = [0; 76]
+    let seen = SpanSet.new(d.hash_key)
     for length in shortest..=longest {
         if characters < length { continue }
-        let ngrams = create_ngrams(text, words, length, d.hash_key)
-        if length == 1 { d.count_unigrams(models, text, ngrams, filtered, mut unigram_counts) }
-        for l in ALL_LANGUAGES {
-            if !filtered.has(l) { continue }
-            let sum = d.sum_of_ngram_probabilities(models, text, ngrams, l)
-            if sum < 0.0 {
-                sums[l.index()] = sums[l.index()] + sum
-                if length == shortest { first_length[l.index()] = sum }
+        seen.collect(lowered_text, words, length)
+        if seen.as_slice().is_empty() { continue }
+        seen.sort(lowered_text)
+        let ngrams = seen.as_slice()
+        let lcps = seen.lcps_slice()
+        if length == 1 {
+            for l in ALL_LANGUAGES {
+                if !filtered.has(l) { continue }
+                let .Some(model) = d.models.find(models, l, .Ngrams) else { continue }
+                let count: u32 = 0
+                let sum: f64 = 0.0
+                for u in ngrams {
+                    if model.get(u.slice(lowered_text)) is .Some(bits) {
+                        count += 1
+                        sum += std.f64.from_bits(bits)
+                    }
+                }
+                let idx = l.index()
+                unigram_counts[idx] = count
+                if sum < 0.0 {
+                    sums[idx] = sums[idx] + sum
+                    if length == shortest { first_length[idx] = sum }
+                }
+            }
+        } else {
+            for l in ALL_LANGUAGES {
+                if !filtered.has(l) { continue }
+                let .Some(model) = d.models.find(models, l, .Ngrams) else { continue }
+                let sum = model.sum_sorted_prefixes(lowered_text, ngrams, lcps)
+                if sum < 0.0 {
+                    let idx = l.index()
+                    sums[idx] = sums[idx] + sum
+                    if length == shortest { first_length[idx] = sum }
+                }
             }
         }
     }
@@ -220,61 +275,46 @@ priv fn sort_values(mut values: Vec<ConfidenceValue>) {
 
 // ── Ngram probabilities ────────────────────────────────────────────────────────────────────────
 
-/// Adds up the log probabilities of the ngrams. An ngram the model doesn't know counts with its
-/// longest known prefix.
-priv fn Detector.sum_of_ngram_probabilities(d: Detector, models: Models, text: [u8], ngrams: [Span], language: Language) -> f64 {
-    let .Some(model) = d.models.find(models, language, .Ngrams) else { return 0.0 }
-    let sum: f64 = 0.0
-    for ngram in ngrams {
-        let to = ngram.to
-        while to > ngram.from {
-            if model.get(text[ngram.from..to]) is .Some(bits) { sum += std.f64.from_bits(bits); break }
-            to = unicode.step_back(text, to)
-        }
-    }
-    sum
-}
-
-priv fn Detector.count_unigrams(d: Detector, models: Models, text: [u8], unigrams: [Span], languages: LanguageSet, mut counts: [u32; 76]) {
-    for l in ALL_LANGUAGES {
-        if !languages.has(l) { continue }
-        let .Some(model) = d.models.find(models, l, .Ngrams) else { continue }
-        for u in unigrams { if model.contains(u.slice(text)) { counts[l.index()] = counts[l.index()] + 1 } }
-    }
-}
-
 /// Low accuracy mode and single-language detectors: does exactly one language own one of the
 /// ngrams? Longer ngrams go first.
 priv fn Detector.detect_with_unique_and_common_ngrams(d: Detector, models: Models, text: [u8], words: [Span]) -> Option<Language> {
     let found = LanguageSet.empty()
+    let seen = SpanSet.new(d.hash_key)
     let length = MAX_NGRAM_LENGTH
     while length > 0 {
-        let ngrams = create_ngrams(text, words, length, d.hash_key)
-        for l in ALL_LANGUAGES {
-            if !d.languages.has(l) { continue }
-            let hit = if length == 1 {
-                let is_checked = l == .Hindi || l == .Marathi || l == .Japanese && d.is_built_from_one_language || d.languages_with_single_unique_script.has(l)
-                is_checked && d.has_unique_or_common_ngram(models, text, ngrams, l)
-            } else if length == 2 {
-                d.has_any(models, text, ngrams, l, .UniqueNgrams)
-            } else {
-                d.has_unique_or_common_ngram(models, text, ngrams, l)
+        seen.collect(text, words, length)
+        if !seen.as_slice().is_empty() {
+            seen.sort(text)
+            let ngrams = seen.as_slice()
+            let lcps = seen.lcps_slice()
+            for l in ALL_LANGUAGES {
+                if !d.languages.has(l) || found.has(l) { continue }
+                let hit = if length == 1 {
+                    let is_checked = l == .Hindi || l == .Marathi || l == .Japanese && d.is_built_from_one_language || d.languages_with_single_unique_script.has(l)
+                    is_checked && d.has_unique_or_common_ngram(models, text, ngrams, lcps, l)
+                } else if length == 2 {
+                    d.has_any(models, text, ngrams, lcps, l, .UniqueNgrams)
+                } else {
+                    d.has_unique_or_common_ngram(models, text, ngrams, lcps, l)
+                }
+                if hit {
+                    found.insert(l)
+                    if found.len() > 1 { return .None }
+                }
             }
-            if hit { found.insert(l) }
         }
         length -= 1
     }
     if found.len() == 1 { found.first() } else { .None }
 }
 
-priv fn Detector.has_unique_or_common_ngram(d: Detector, models: Models, text: [u8], ngrams: [Span], language: Language) -> bool {
-    d.has_any(models, text, ngrams, language, .UniqueNgrams) || d.is_built_from_one_language && d.has_any(models, text, ngrams, language, .MostCommonNgrams)
+priv fn Detector.has_unique_or_common_ngram(d: Detector, models: Models, text: [u8], ngrams: [Span], lcps: [u8], language: Language) -> bool {
+    d.has_any(models, text, ngrams, lcps, language, .UniqueNgrams) || d.is_built_from_one_language && d.has_any(models, text, ngrams, lcps, language, .MostCommonNgrams)
 }
 
-priv fn Detector.has_any(d: Detector, models: Models, text: [u8], ngrams: [Span], language: Language, kind: ModelKind) -> bool {
+priv fn Detector.has_any(d: Detector, models: Models, text: [u8], ngrams: [Span], lcps: [u8], language: Language, kind: ModelKind) -> bool {
     let .Some(model) = d.models.find(models, language, kind) else { return false }
-    for ngram in ngrams { if model.contains(ngram.slice(text)) { return true } }
-    false
+    model.contains_any_sorted(text, ngrams, lcps)
 }
 
 // ── Rules ──────────────────────────────────────────────────────────────────────────────────────
@@ -316,39 +356,52 @@ priv fn top_two(counts: [u32]) -> TopTwo {
 fn Detector.detect_with_rules(d: Detector, text: [u8], words: [Span], languages: LanguageSet) -> Option<Language> {
     // Slot 0 counts words of unknown language, slot `i + 1` words of language `i`.
     let totals: [u32; 77] = [0; 77]
+    let counts: [u32; 76] = [0; 76]
     let half_word_count = words.len().to_f64() * 0.5
     let chinese = Language.Chinese.index()
     let japanese = Language.Japanese.index()
 
     for word in words {
-        let counts: [u32; 76] = [0; 76]
-        let at = word.from
+        // No single-language alphabet, Han/Kana, or UNIQUE_CHARACTERS contains ASCII (< 0x80).
+        let at = std.bytes.find_non_ascii(text, word.from, word.to)
+        if at == word.to {
+            totals[0] = totals[0] + 1
+            continue
+        }
+        let any_hit = false
         while at < word.to {
+            if text[at] < 0x80 { at += 1; continue }
             let c = unicode.decode(text, at)
             let p = unicode.properties(c.value)
-            let is_match = false
-            for owner in d.single_language_alphabets {
+            let is_match = for owner in d.single_language_alphabets {
                 if is_in(p, owner.alphabet) {
                     counts[owner.language.index()] = counts[owner.language.index()] + 1
-                    is_match = true
-                    break
+                    any_hit = true
+                    break true
                 }
-            }
+            } else { false }
             if !is_match {
                 if is_in(p, .Han) {
                     counts[chinese] = counts[chinese] + 1
+                    any_hit = true
                 } else if is_in(p, .Hiragana) || is_in(p, .Katakana) {
                     counts[japanese] = counts[japanese] + 1
+                    any_hit = true
                 } else if is_in(p, .Latin) || is_in(p, .Cyrillic) || is_in(p, .Devanagari) {
                     let character = text[at..at + c.len]
-                    for l in ALL_LANGUAGES {
-                        if d.languages_with_unique_characters.has(l) && contains_bytes(UNIQUE_CHARACTERS[l.index()], character) {
+                    for l in d.unique_char_languages {
+                        if contains_bytes(UNIQUE_CHARACTERS[l.index()], character) {
                             counts[l.index()] = counts[l.index()] + 1
+                            any_hit = true
                         }
                     }
                 }
             }
             at += c.len
+        }
+        if !any_hit {
+            totals[0] = totals[0] + 1
+            continue
         }
         let top = top_two(counts)
         let slot: u64 = if top.distinct == 0 { 0 }
@@ -356,6 +409,7 @@ fn Detector.detect_with_rules(d: Detector, text: [u8], words: [Span], languages:
             else if languages.has_index(top.first) && top.first_count > top.second_count { top.first + 1 }
             else { 0 }
         totals[slot] = totals[slot] + 1
+        for i in 0..76 { counts[i] = 0 }
     }
 
     if totals[0].to_f64() < half_word_count { totals[0] = 0 }
@@ -372,13 +426,36 @@ fn Detector.detect_with_rules(d: Detector, text: [u8], words: [Span], languages:
 fn Detector.filter_by_rules(_d: Detector, text: [u8], words: [Span], languages: LanguageSet) -> LanguageSet {
     let half_word_count = words.len().to_f64() * 0.5
     let alphabet_counts: [u32; 18] = [0; 18]
+    let non_ascii_words: Vec<Span> = []
+    let latin_slot = Alphabet.Latin.tag().to_u64()
+    let latin_prop = Alphabet.Latin.tag().to_u16() + 1
+
     for word in words {
-        for alphabet in ALL_ALPHABETS {
-            if is_written_in(text, word, alphabet) {
-                alphabet_counts[alphabet.tag().to_u64()] = alphabet_counts[alphabet.tag().to_u64()] + unicode.count(word.slice(text)).to_u32()
-                break
+        let first_non_ascii = std.bytes.find_non_ascii(text, word.from, word.to)
+        if first_non_ascii == word.to {
+            let at = word.from
+            let ok = true
+            while at < word.to {
+                if (unicode.properties(text[at].to_u32()) & 31) != latin_prop { ok = false; break }
+                at += 1
             }
+            if ok { alphabet_counts[latin_slot] = alphabet_counts[latin_slot] + (word.to - word.from).to_u32() }
+            continue
         }
+        non_ascii_words.push(word)
+        let c0 = unicode.decode(text, word.from)
+        let alpha = unicode.properties(c0.value) & 31
+        if alpha == 0 { continue }
+        let n: u32 = 1
+        let ok = true
+        let at = word.from + c0.len
+        while at < word.to {
+            let c = unicode.decode(text, at)
+            if (unicode.properties(c.value) & 31) != alpha { ok = false; break }
+            n += 1
+            at += c.len
+        }
+        if ok { alphabet_counts[(alpha - 1).to_u64()] = alphabet_counts[(alpha - 1).to_u64()] + n }
     }
     let top = top_two(alphabet_counts)
     if top.distinct == 0 { return languages }
@@ -391,11 +468,15 @@ fn Detector.filter_by_rules(_d: Detector, text: [u8], words: [Span], languages: 
     let filtered = LanguageSet.empty()
     for l in ALL_LANGUAGES { if languages.has(l) && l.uses(alphabet) { filtered.insert(l) } }
 
+    // Every character in RULE_CHARACTERS is non-ASCII (>= U+00C0).
+    if non_ascii_words.is_empty() { return filtered }
+
     let counts: [u32; 76] = [0; 76]
     for rule in 0..CHARACTER_RULE_COUNT {
         let relevant = filtered.intersect(RULE_LANGUAGES[rule])
+        if relevant.is_empty() { continue }
         let characters: [u8] = RULE_CHARACTERS[rule]
-        for word in words {
+        for word in non_ascii_words {
             let at: u64 = 0
             while at < characters.len() {
                 let len = std.text.scalar_len(characters[at])
@@ -409,16 +490,6 @@ fn Detector.filter_by_rules(_d: Detector, text: [u8], words: [Span], languages: 
     let subset = LanguageSet.empty()
     for l in ALL_LANGUAGES { if counts[l.index()] != 0 && counts[l.index()].to_f64() >= half_word_count { subset.insert(l) } }
     if subset.is_empty() { filtered } else { subset }
-}
-
-priv fn is_written_in(text: [u8], word: Span, alphabet: Alphabet) -> bool {
-    let at = word.from
-    while at < word.to {
-        let c = unicode.decode(text, at)
-        if !is_in(unicode.properties(c.value), alphabet) { return false }
-        at += c.len
-    }
-    true
 }
 
 // ── Mixed-language text ────────────────────────────────────────────────────────────────────────

@@ -50,7 +50,7 @@ pub fn next_word(text: [u8], at: u64) -> Option<Span> {
 
 /// Every word of `text`, in order.
 pub fn find_words(text: [u8]) -> Vec<Span> {
-    let words: Vec<Span> = []
+    let words: Vec<Span> = Vec.with_capacity(text.len() / 5 + 4)
     let at: u64 = 0
     while next_word(text, at) is .Some(w) {
         words.push(w)

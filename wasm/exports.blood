@@ -47,7 +47,8 @@ pub fn detector_new(models: [u8], lo: u64, hi: u64, distance: f64, is_low_accura
     let k: [u8; 16] = [0u8; 16]
     for i in 0..16 { k[i] = key[i] }
     try {
-        let b = lingua.DetectorBuilder.from_set(lingua.LanguageSet { lo, hi })?.with_minimum_relative_distance(distance)?.with_hash_key(std.crypto.SipKey.from_bytes(k))
+        let masked_hi = hi & 0xfffu64
+        let b = lingua.DetectorBuilder.from_set(lingua.LanguageSet { lo, hi: masked_hi })?.with_minimum_relative_distance(distance)?.with_hash_key(std.crypto.SipKey.from_bytes(k))
         if is_low_accuracy != 0 { b = b.with_low_accuracy_mode() }
         std.hot.box_new_shared(b.build(lingua.Models.trusted(models)))
     } catch { lingua.BuilderError.MissingLanguage | lingua.BuilderError.MinimumRelativeDistance => 0 }
@@ -60,9 +61,8 @@ pub fn detector_free(handle: u64) { std.hot.box_drop<lingua.Detector>(handle) }
 @export("lingua_confidence_values")
 pub fn confidence_values(handle: u64, models: [u8], text: [u8], mut out: [u8]) -> u32 {
     if out.len() < CONFIDENCE_BYTES { return 0 }
-    let owned = std.text.from_utf8_slice(text) ?? ""
     let values = std.hot.with_box<lingua.Detector, Vec<lingua.ConfidenceValue>>(handle) { d =>
-        d.compute_language_confidence_values(lingua.Models.trusted(models), owned)
+        d.compute_language_confidence_values_utf8(lingua.Models.trusted(models), text) ?? d.compute_language_confidence_values(lingua.Models.trusted(models), "")
     }
     for i in 0..values.len() {
         std.bytes.store_u64_le_slice(mut out, i * 8, std.f64.to_bits(values[i].value))
@@ -74,19 +74,18 @@ pub fn confidence_values(handle: u64, models: [u8], text: [u8], mut out: [u8]) -
 /// Confidence of one language, by number.
 @export("lingua_confidence_of")
 pub fn confidence_of(handle: u64, models: [u8], text: [u8], language: u32) -> f64 {
+    if language.to_u64() >= lingua.LANGUAGE_COUNT { return 0.0 }
     let l = lingua.ALL_LANGUAGES[language.to_u64()]
-    let owned = std.text.from_utf8_slice(text) ?? ""
     std.hot.with_box<lingua.Detector, f64>(handle) { d =>
-        d.compute_language_confidence(lingua.Models.trusted(models), owned, l)
+        d.compute_language_confidence_utf8(lingua.Models.trusted(models), text, l) ?? 0.0
     }
 }
 
 /// Number of the most likely language, or -1 when it can't be told reliably.
 @export("lingua_detect")
 pub fn detect(handle: u64, models: [u8], text: [u8]) -> i32 {
-    let owned = std.text.from_utf8_slice(text) ?? ""
     let found = std.hot.with_box<lingua.Detector, Option<lingua.Language>>(handle) { d =>
-        d.detect_language_of(lingua.Models.trusted(models), owned)
+        d.detect_language_of_utf8(lingua.Models.trusted(models), text) ?? .None
     }
     match found { .Some(l) => l.index().to_i32(), .None => -1 }
 }
@@ -96,10 +95,10 @@ pub fn detect(handle: u64, models: [u8], text: [u8]) -> i32 {
 /// `out` needs 16 bytes per byte of text at most.
 @export("lingua_detect_multiple")
 pub fn detect_multiple(handle: u64, models: [u8], text: [u8], mut out: [u8]) -> u32 {
-    let owned = std.text.from_utf8_slice(text) ?? ""
     let results = std.hot.with_box<lingua.Detector, Vec<lingua.DetectionResult>>(handle) { d =>
-        d.detect_multiple_languages_of(lingua.Models.trusted(models), owned)
+        d.detect_multiple_languages_of_utf8(lingua.Models.trusted(models), text) ?? []
     }
+    if out.len() < results.len() * 16 { return 0 }
     let at: u64 = 0
     let chars: u64 = 0
     for i in 0..results.len() {

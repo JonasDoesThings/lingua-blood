@@ -24,7 +24,15 @@ pub fn main() -> u8 {
             std.Malformed { .. } => complain("bad number or text")
             std.json.Bad { .. } => complain("bad JSON")
             std.os.Errno { .. } => complain("the system refused a request")
-            _ => complain("the writer refused its input")
+            lingua.writer.WriterError.PathNotAbsolute { .. }
+            | lingua.writer.WriterError.PathMissing { .. }
+            | lingua.writer.WriterError.NotAFile { .. }
+            | lingua.writer.WriterError.NotADirectory { .. }
+            | lingua.writer.WriterError.BadCharacterClass { .. }
+            | lingua.writer.WriterError.LineTooShort { .. }
+            | lingua.writer.WriterError.TooFewWords
+            | lingua.writer.WriterError.NoLanguages
+            | lingua.writer.WriterError.NoNgramsWanted => complain("the writer refused its input")
         }
     }
 }
@@ -133,7 +141,7 @@ fn golden(d: lingua.Detector, models: lingua.Models, text: str) -> std.bytes.Byt
 
 /// Times `compute_language_confidence_values`: per call when single-threaded, per pass over all
 /// texts when parallel. `sink` keeps the results alive and lets the harness compare both programs.
-fn bench(models: lingua.Models, texts: [str], out_path: str, is_low: bool, is_parallel: bool, warmup: u64, passes: u64, key: std.crypto.SipKey) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn bench(models: lingua.Models, texts: [str], out_path: str, is_low: bool, is_parallel: bool, warmup: u64, passes: u64, key: std.crypto.SipKey) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let builder = lingua.DetectorBuilder.from_all_languages().with_preloaded_language_models()
     if is_low { builder = builder.with_low_accuracy_mode() }
     let started = std.perf.now_ns()
