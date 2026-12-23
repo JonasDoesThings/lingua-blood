@@ -147,6 +147,62 @@ test "sorted windows hold every ngram once, in the order of the bytes" {
     } } }
 }
 
+/// At least `size` bytes of made-up words, the same on every run. Half of them come from a small
+/// stock, so that many ngrams repeat, and the other half are new. Without `spaces` it's one word.
+@overflow(wrap)
+fn long_text(letters: str, size: u64, spaces: bool) -> std.bytes.Bytes {
+    let alphabet: [u8] = letters
+    let choices: Vec<u32> = []
+    let at: u64 = 0
+    while at < alphabet.len() { let c = unicode.decode(alphabet, at); choices.push(c.value); at += c.len }
+    let out = std.bytes.Bytes.with_capacity(size + 64)
+    let words: u64 = 0
+    while out.len() < size {
+        words += 1
+        let state = (if words % 2 == 0 { words % 512 } else { words }) * 0x9e37_79b9_7f4a_7c15u64
+        for _ in 0..(1 + (state >> 60) % 9) {
+            state = state * 6364136223846793005u64 + 1442695040888963407u64
+            out.push_scalar(choices[(state >> 33) % choices.len()])
+        }
+        if spaces { out.push_byte(' ') }
+    }
+    out
+}
+
+/// Whether `found` holds the characters of each window in `sorted`, without the repeated ones.
+fn is_deduplicated<W: Window + std.Copy>(found: [W], coding: Coding, sorted: [Wide]) -> bool {
+    let n: u64 = 0
+    for i in 0..sorted.len() {
+        if i > 0 && sorted[i] == sorted[i - 1] { continue }
+        if n == found.len() { return false }
+        for k in 0..MAX_NGRAM_LENGTH { if found[n].scalar(k, coding) != sorted[i].scalar(k, coding) { return false } }
+        n += 1
+    }
+    n == found.len()
+}
+
+test "texts far above 64 KB keep every window once" {
+    // Letters that fit into few bits per character, and letters that don't.
+    for letters in ["abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyzạảấầẩẫ𐐨𐐩𐐪𐐫"] { for spaces in [true, false] {
+        let bytes = long_text(letters, CHUNK_THRESHOLD * 12, spaces)
+        let text: [u8] = bytes.view_of()
+        let words = find_words(text)
+        assert (words.len() == 1) == !spaces
+        for (size, least) in [(3u64, 3u64), (MAX_NGRAM_LENGTH, 1u64)] {
+            let found = Windows.of(text, words, size, least)
+            // The same windows without chunks. The wide form fits any text.
+            let all = Windows.none()
+            all.fill_wide(text, words, size, least)
+            all.wide.sort_unstable()
+            assert found.wide.is_empty() == (letters.len() == 26)
+            assert if found.wide.is_empty() { is_deduplicated<u64>(found.narrow, found.coding, all.wide) } else { is_deduplicated<Wide>(found.wide, found.coding, all.wide) }
+            // Enough windows for several chunks. With five characters, one chunk can't hold the distinct ones.
+            assert all.wide.len() > CHUNK_THRESHOLD * 3
+            assert size == 3 || found.narrow.len() + found.wide.len() > CHUNK_THRESHOLD
+        }
+    } }
+}
+
 test "unique and common ngrams decide before the scores do" {
     let pack = pack_of(small_source())
     let models = Models.from_bytes(pack.view_of())?

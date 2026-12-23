@@ -1,6 +1,7 @@
 // Compares the port with lingua-rs' own wasm-pack build, method by method.
 // LINGUA_REFERENCE points to the wasm-pack output; LINGUA_PORT to the port's folder.
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
@@ -44,6 +45,30 @@ for (const [name, setup] of Object.entries(setups)) {
     a.free(); b.free();
   });
 }
+// Above 64 KB the port removes repeated ngrams in chunks. No text in dev/parity is that long.
+// A giant word is left to `blood test`: lingua-rs needs minutes for it.
+test("texts far above 64 KB", () => {
+  // The first words come only once, so the port has to keep their ngrams through all chunks.
+  const long = {
+    "a phrase": "Pizza quizzes! " + "languages are awesome. ".repeat(20000),
+    "a phrase with letters far apart": "Pizza quizzes! " + "languages are awesome 𐐨𐐩𐐪. ".repeat(15000),
+    "different texts": JSON.parse(fs.readFileSync(`${root}/dev/bench/texts/all.json`, "utf8")).join(" ").repeat(2),
+  };
+  for (const [name, text] of Object.entries(long)) {
+    assert.ok(Buffer.byteLength(text) > 6 * 65536, name);
+    for (const setup of [setups["all languages"], setups["low accuracy"]]) {
+      const a = setup(rust.LanguageDetectorBuilder).build();
+      const b = setup(blood.LanguageDetectorBuilder).build();
+      const x = sorted(a.computeLanguageConfidenceValues(text)), y = sorted(b.computeLanguageConfidenceValues(text));
+      assert.equal(b.detectLanguageOf(text), a.detectLanguageOf(text), name);
+      assert.equal(y.length, x.length);
+      y.forEach((v, i) => { assert.equal(v.language, x[i].language); assert.ok(Math.abs(v.value - x[i].value) < 1e-12, name); });
+      // A missing ngram shows only while several languages share the confidence.
+      if (name !== "different texts") assert.ok(y.filter((v) => v.value > 0.01).length > 1, name);
+      a.free(); b.free();
+    }
+  }
+});
 const failures = {
   "no languages": (m) => m.LanguageDetectorBuilder.fromLanguages(),
   "unknown languages only": (m) => m.LanguageDetectorBuilder.fromLanguages("Klingon"),
