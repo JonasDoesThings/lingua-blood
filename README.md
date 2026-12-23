@@ -24,8 +24,6 @@ We compared Blood with lingua-rs 1.9.0 on 600 subject lines, tickets and emails 
 | Peak process RSS | 336 MB | 944 MB |
 
 Measured on Apple M1 Pro with macOS 15.8.3. [Full results](BENCHMARK.md) include parallel and low accuracy tests, loading times and memory use.
-
-The [before-and-after comparison](BENCHMARK.md#shared-ngram-index) shows how the shared ngram index affects latency and memory.
 <!-- end -->
 
 ## Use from Node.js
@@ -96,8 +94,6 @@ out/lingua-cli detect out/models.bin "languages are awesome"
 # Needs wasm-ld. On macOS: brew install llvm lld, and export BLOOD_CC="$(brew --prefix llvm)/bin/clang"
 blood build lingua.wasm --target wasm32-unknown-unknown --emit cdylib --release -o out/lingua.wasm
 ```
-
-Packs made before the shared index are refused. Run `pack` again to replace them.
 
 `dev/npm.sh` does all of the above and assembles the npm package in `out/blood-wasm`. Publish it with `npm publish ./out/blood-wasm`, and add `--tag rc` for a release candidate.
 

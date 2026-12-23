@@ -50,21 +50,16 @@ latency("Native, all CPUs", "parallel", NATIVE, [("", "all", "high")], f"One sam
 latency("Native, low accuracy mode", "native", NATIVE, [("", "all", "low")], "One thread, all 600 texts.")
 huge = machine["huge_pages"]
 pages = {None: "", "always": "transparent huge pages on (the default on Debian)"}.get(huge, f"transparent huge pages set to `{huge}`")
-o += ["## How it's measured", "",
+o += ["## Why the port is faster", "",
+      "lingua-rs looks up each ngram in the model of every candidate language, one language after another. The port stores all languages in one index, so a single lookup returns the score of every language that knows the ngram. The scores are the same.", "",
+      "The gain depends on how many languages are left after the rules have looked at the alphabet and characters. Many languages share the Latin script, so expect a smaller gain for other scripts and for detectors built with few languages.", "",
+      "## How it's measured", "",
       f"- We ran six rounds on a machine with {machine['cpu']}, {machine['cpus']} CPUs and {machine['system']}. Each run used a fresh process or browser.",
       "- The high accuracy tests used four warmup passes and four measured passes per category, giving 14,400 samples per engine and runtime. Low accuracy used two of each across all 600 texts, giving 7,200 samples per engine. The parallel tests used three warmup and eight measured passes per round, giving 48 batch timings per engine.",
       "- The harness compares the sum of top confidence values across runs and the top language per text in WebAssembly. Use `dev/parity/run.sh` to compare individual predictions and confidence values.",
       "- Other programs shared the machine and may have affected tail latencies."] + ([f"- Measured with {pages}."] if pages else []) + ["",
       "To reproduce the full comparison, run `dev/bench/setup.sh`, `python3 dev/bench/run.py` and `python3 dev/bench/report.py`.", ""]
-# Keep the separate before/after study when regenerating the Rust comparison.
-report = W / "BENCHMARK.md"
-marker = "<!-- Paired measurements -->"
-paired = ""
-if report.exists():
-    _, divider, rest = report.read_text().partition(marker)
-    if divider:
-        paired = "\n" + divider + rest
-report.write_text(re.sub(r"\n{3,}", "\n\n", "\n".join(o)) + paired)
+(W / "BENCHMARK.md").write_text(re.sub(r"\n{3,}", "\n\n", "\n".join(o)))
 
 a, b = numbers("wasm", "node blood", None), numbers("wasm", "node rust", None)
 row = lambda label, x, y: f"| {label} | {x} | {y} |"
@@ -81,8 +76,6 @@ section += ["", "| Node.js | Blood port | lingua-rs (`wasm-pack`) |", "|---|--:|
             row("Loading the module and models", *ms("load_ms")), row("First call", *ms("first_ms")),
             row("Process RSS after the run", *mb("rss_mb")), row("Peak process RSS", *mb("peak_rss_mb"))]
 section += ["", f"Measured on {machine['cpu']} with {machine['system']}{', ' + pages if pages else ''}. [Full results](BENCHMARK.md) include parallel and low accuracy tests, loading times and memory use."]
-if "## Shared ngram index" in paired:
-    section.append("\nThe [before-and-after comparison](BENCHMARK.md#shared-ngram-index) shows how the shared ngram index affects latency and memory.")
 readme = (W / "README.md").read_text()
 readme, n = re.subn(r"(<!-- dev/bench/report.py -->\n).*?(<!-- end -->)", lambda m: m[1] + "\n".join(section) + "\n" + m[2], readme, flags=re.S)
 assert n == 1

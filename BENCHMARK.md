@@ -79,6 +79,12 @@ One thread, all 600 texts.
 | Blood port | 0.035 | 0.047 | 0.199 |
 | lingua-rs | 2.303 | 2.832 | 10.579 |
 
+## Why the port is faster
+
+lingua-rs looks up each ngram in the model of every candidate language, one language after another. The port stores all languages in one index, so a single lookup returns the score of every language that knows the ngram. The scores are the same.
+
+The gain depends on how many languages are left after the rules have looked at the alphabet and characters. Many languages share the Latin script, so expect a smaller gain for other scripts and for detectors built with few languages.
+
 ## How it's measured
 
 - We ran six rounds on a machine with Apple M1 Pro, 8 CPUs and macOS 15.8.3. Each run used a fresh process or browser.
@@ -87,64 +93,3 @@ One thread, all 600 texts.
 - Other programs shared the machine and may have affected tail latencies.
 
 To reproduce the full comparison, run `dev/bench/setup.sh`, `python3 dev/bench/run.py` and `python3 dev/bench/report.py`.
-
-<!-- Paired measurements -->
-
-## Shared ngram index
-
-The original detector looked up each text prefix in every candidate language's finite state transducer (FST). The current pack uses one FST for all languages. A lookup returns the languages that know the prefix and their original 64-bit scores. Each language inherits its own longest known prefix when a longer match is missing. SIMD adds scores for two languages at a time, keeping the order of additions within each language unchanged.
-
-We compared release builds of `817e109` with its per-language pack and the first detector with the shared index. Each row measures confidence values for all 76 languages on the same [600 texts](dev/bench/texts/all.json). Times are **microseconds per text**. Memory is the median peak process RSS in decimal MB, except Chromium, which reports the largest renderer's RSS after the run.
-
-| Runtime and mode | Median before → after | Speedup | Mean before → after | p99 before → after | RSS before → after |
-|---|---:|---:|---:|---:|---:|
-| Native high | 542.0 → 40.8 | 13.3× | 647.8 → 50.4 | 2024 → 174 | 273 → 243 |
-| Native low | 353.2 → 33.0 | 10.7× | 453.0 → 44.5 | 1760 → 178 | 282 → 255 |
-| Node.js WebAssembly high | 500.8 → 49.4 | 10.1× | 583.7 → 59.9 | 1645 → 184 | 363 → 337 |
-| Node.js WebAssembly low | 449.4 → 47.1 | 9.5× | 576.9 → 62.1 | 2236 → 245 | 361 → 337 |
-| Chromium WebAssembly high | 530 → 50 | 10.6× | 619.4 → 58.2 | 1820 → 185 | 608 → 547 |
-
-Native high-accuracy medians fell from 172 to 13 µs for subjects, 566 to 40 µs for tickets and 1101 to 83 µs for emails. With eight native threads, the median for a batch of all 600 texts fell from 49.83 to 4.47 ms. Node.js median load time fell from 45.5 to 42.2 ms and the first call from 4.35 to 1.94 ms.
-
-We ran six paired rounds in fresh processes, alternating which build ran first. Two warmup passes and three measured passes gave 10,800 calls per build per row. Parallel runs used eight measured passes per round. The shared machine ran macOS 15.8.3 on an Apple M1 Pro with Blood 0.0.19, Node.js 24.15.0 and headless Chromium 161.0.8219.4. The mix covers 12 Latin-script languages. Speedups depend on how many languages the rules leave to score, and the browser clock has 5 µs resolution.
-
-The native golden output matched the old build byte for byte in both modes on 225,790 upstream texts and 6,671 edge, mixed and fuzz cases. This covers all confidence values, their order, language choices, section boundaries and word counts. The WebAssembly builds also matched on 1,360 texts in both modes.
-
-Creating the pack took 5.4 seconds and peaked at 350 MB RSS in one run. It is 265,828,222 bytes, down from 290,279,570. The shared index processes all languages together even when the detector only needs two. In two additional Node.js runs with English and German only, median latency rose from about 28 µs to 41–44 µs.
-
-To repeat the comparison, build `817e109` and the current version in separate checkouts, create a pack with each build's own `pack` command, and run both with `bench`. Use `low` for low accuracy.
-
-```sh
-out/lingua-cli bench out/models.bin dev/bench/texts/all.json out/native.json high single 2 3
-LINGUA_MODELS=out/models.bin node dev/bench/node.mjs blood dev/bench/texts/all.json out/node.json high 2 3
-```
-
-## Ngram optimization
-
-This earlier step came before the shared index. All its measurements, including memory and packing, use the per-language pack. We compared release builds of `de20abc` and `817e109` on the same Apple M1 Pro with Blood 0.0.19 and Node.js 24.15.0. From `817e109` on, the detector visited each distinct ngram prefix once per model. The largest gains came from low accuracy mode and short texts. For native high accuracy, the mean time for subject lines fell from 0.318 to 0.215 ms. Emails mostly used the existing trigram path and averaged 1.134 ms before and 1.141 ms after.
-
-| Runtime and mode | Median before → after (ms) | Mean before → after (ms) | p99 before → after (ms) |
-|---|---:|---:|---:|
-| Native high | 0.619 → 0.562 | 0.693 → 0.648 | 1.795 → 1.817 |
-| Native low | 0.792 → 0.395 | 0.902 → 0.531 | 2.939 → 2.162 |
-| Node.js WebAssembly high | 0.732 → 0.639 | 0.818 → 0.727 | 2.144 → 2.018 |
-| Node.js WebAssembly low | 0.868 → 0.459 | 1.004 → 0.615 | 3.374 → 2.483 |
-
-Each row measures confidence values for all 76 languages on [the 600 texts](dev/bench/texts/all.json). We alternated build order across four paired rounds in fresh processes, with two warmup passes and three measured passes each, giving 7,200 calls per build per row. The parallel native benchmark used eight measured passes per round. Its median time for the whole batch fell from 61.08 to 57.23 ms. The machine was shared, so small differences and tail latencies may reflect other activity.
-
-To repeat it, build both commits and create the pack with their own `pack` command. For a native run use `out/lingua-cli bench out/models.bin dev/bench/texts/all.json out/bench.json high single 2 3`. For WebAssembly use `node dev/bench/node.mjs blood dev/bench/texts/all.json out/bench.json high 2 3`. Substitute `low` for `high` to test low accuracy.
-
-### Node.js memory before and after
-
-The optimization showed no consistent reduction in Node.js memory use. Both builds loaded the same 290 MB model pack into WebAssembly memory. High accuracy peak RSS was lower in 6 of 18 pairs and low accuracy peak RSS was lower in 7 of 18 pairs.
-
-| Mode | Median RSS after the run, before → after (MB) | Median peak RSS, before → after (MB) |
-|---|---:|---:|
-| High accuracy | 361.3 → 362.2 | 361.3 → 362.2 |
-| Low accuracy | 361.9 → 361.8 | 362.1 → 361.8 |
-
-We ran the Node.js harness in fresh processes and alternated which build ran first. High accuracy used six pairs per text category with four warmup and four measured passes. Low accuracy used 18 pairs over all 600 texts with two warmup and two measured passes. Every pair agreed on the top languages and the sum of their confidence values.
-
-### Native model packing
-
-`817e109` wrote the index into the same buffer as the model data. The [shared index](#shared-ngram-index) has since replaced this format. Across four paired CLI runs, median peak resident memory fell from 629 MB to 333 MB. The 290,279,570-byte output matched the old pack byte for byte.
