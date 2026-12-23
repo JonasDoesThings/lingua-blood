@@ -20,7 +20,19 @@ word counts; confidence values agree to within 1e-12.
 ## Results
 
 <!-- dev/bench/report.py -->
-Not measured yet. `dev/bench/setup.sh`, `python3 dev/bench/run.py` and `python3 dev/bench/report.py` fill this in and write `BENCHMARK.md`.
+WebAssembly in Node.js 24.15.0, with all 76 languages and 600 support tickets, emails and subject lines:
+
+| | Blood port | lingua-rs (`wasm-pack`) |
+|---|--:|--:|
+| Latency per text, p50 | 0.73 ms | 2.40 ms |
+| Latency per text, avg | 0.79 ms | 2.79 ms |
+| Latency per text, p99 | 2.1 ms | 7.8 ms |
+| Loading the module and the models | 47 ms | 122 ms |
+| First call | 6 ms | 41 ms |
+| Memory of the process | 362 MB | 676 MB |
+| Peak memory | 362 MB | 944 MB |
+
+Measured on Apple M1 Pro with macOS 15.8.3. [BENCHMARK.md](BENCHMARK.md) has the full results, also for Chromium and native builds.
 <!-- end -->
 
 ## Build
