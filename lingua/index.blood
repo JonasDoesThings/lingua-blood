@@ -65,21 +65,37 @@ fn Index.score(index: Index, windows: Windows, trigrams_only: bool, mut scores: 
 
 /// Reads the row at `at`: a count, then a language number and the bits of an `f64` per language.
 /// Adds the scores to the sums or keeps them in `kept`, which both have `COLUMNS` cells per length.
-/// Returns a bit for each column that had a score.
+/// Returns a bit for each column that had a score. When `sparse` is true and the row holds many
+/// inactive languages, skips `SPARE` entries to avoid serializing on `sums[first + SPARE]`.
 @inline(always)
 @overflow(wrap)
-priv fn read_row(rows: [u8], at: u64, column: [u8; 256], first: u64, adds: bool, mut sums: [f64; 512], keeps: bool, mut kept: [f64; 512]) -> u64 {
-    let row = rows[at + 1..at + 1 + rows[at].to_u64() * 9]
+priv fn read_row(rows: [u8], at: u64, column: [u8; 256], first: u64, sparse: bool, max_dense: u64, adds: bool, mut sums: [f64; 512], keeps: bool, mut kept: [f64; 512]) -> u64 {
+    let count = rows[at].to_u64()
+    let row = rows[at + 1..at + 1 + count * 9]
     let known: u64 = 0
     let pos: u64 = 0
-    while pos < row.len() {
-        let c = column[row[pos].to_u64()].to_u64()
-        let cell = (first + c) & (CELLS - 1)
-        let score = std.f64.from_bits(std.bytes.load_u64_le(row, pos + 1))
-        if adds { sums[cell] = sums[cell] + score }
-        if keeps { kept[cell] = score }
-        known = known | (1u64 << c)
-        pos += 9
+    if sparse && count > max_dense {
+        while pos < row.len() {
+            let c = column[row[pos].to_u64()].to_u64()
+            if c != SPARE {
+                let cell = (first + c) & (CELLS - 1)
+                let score = std.f64.from_bits(std.bytes.load_u64_le(row, pos + 1))
+                if adds { sums[cell] = sums[cell] + score }
+                if keeps { kept[cell] = score }
+                known = known | (1u64 << c)
+            }
+            pos += 9
+        }
+    } else {
+        while pos < row.len() {
+            let c = column[row[pos].to_u64()].to_u64()
+            let cell = (first + c) & (CELLS - 1)
+            let score = std.f64.from_bits(std.bytes.load_u64_le(row, pos + 1))
+            if adds { sums[cell] = sums[cell] + score }
+            if keeps { kept[cell] = score }
+            known = known | (1u64 << c)
+            pos += 9
+        }
     }
     known
 }
@@ -92,6 +108,8 @@ priv fn read_row(rows: [u8], at: u64, column: [u8; 256], first: u64, adds: bool,
 priv fn Index.score_all<W: Window + std.Copy>(index: Index, windows: [W], coding: Coding, trigrams_only: bool, mut scores: Scores) {
     let rows = index.rows
     let languages = (1u64 << scores.languages) - 1
+    let sparse = scores.languages <= 12
+    let max_dense = scores.languages * 2
     let longest: u64 = if trigrams_only { 3 } else { MAX_NGRAM_LENGTH }
     // For the current ngram of each length: the row if it hasn't been read, else its scores and columns.
     let unread: [u64; 8] = [fst.ABSENT; 8]
@@ -118,8 +136,8 @@ priv fn Index.score_all<W: Window + std.Copy>(index: Index, windows: [W], coding
         } else {
             let first = n * COLUMNS
             if row != fst.ABSENT {
-                known[n & 7] = if n == longest { read_row(rows, row, scores.column, first, true, mut scores.sums, false, mut kept) }
-                    else { read_row(rows, row, scores.column, first, true, mut scores.sums, true, mut kept) }
+                known[n & 7] = if n == longest { read_row(rows, row, scores.column, first, sparse, max_dense, true, mut scores.sums, false, mut kept) }
+                    else { read_row(rows, row, scores.column, first, sparse, max_dense, true, mut scores.sums, true, mut kept) }
             }
             if n == 1 {
                 for c in 0..scores.languages { scores.counts[c & 63] = scores.counts[c & 63] + ((known[1] >> c) & 1).to_u32() }
@@ -128,7 +146,7 @@ priv fn Index.score_all<W: Window + std.Copy>(index: Index, windows: [W], coding
             let k = n - 1
             while missing != 0 && k > 0 {
                 if unread[k & 7] != fst.ABSENT {
-                    known[k & 7] = read_row(rows, unread[k & 7], scores.column, k * COLUMNS, false, mut scores.sums, true, mut kept)
+                    known[k & 7] = read_row(rows, unread[k & 7], scores.column, k * COLUMNS, sparse, max_dense, false, mut scores.sums, true, mut kept)
                     unread[k & 7] = fst.ABSENT
                 }
                 let here = missing & known[k & 7]

@@ -61,6 +61,36 @@ pub fn Detector.unload_language_models(mut _d: Detector) {}
 
 pub fn Detector.language_set(d: Detector) -> LanguageSet { d.languages }
 
+/// Size of the flat byte encoding of a `Detector` for FFI hosts that own its storage.
+pub const DETECTOR_STATE_BYTES: u64 = 74
+
+/// Serializes `d` into `out` (`DETECTOR_STATE_BYTES` bytes).
+pub fn Detector.write_state(d: Detector, mut out: [u8]) {
+    std.bytes.store_u64_le_slice(mut out, 0, d.languages.lo)
+    std.bytes.store_u64_le_slice(mut out, 8, d.languages.hi)
+    std.bytes.store_u64_le_slice(mut out, 16, std.f64.to_bits(d.minimum_relative_distance))
+    out[24] = if d.is_low_accuracy_mode_enabled { 1 } else { 0 }
+    out[25] = if d.is_built_from_one_language { 1 } else { 0 }
+    std.bytes.store_u64_le_slice(mut out, 26, d.unigram_languages.lo)
+    std.bytes.store_u64_le_slice(mut out, 34, d.unigram_languages.hi)
+    for i in 0..32u64 { out[42 + i] = d.alphabet_owners[i] }
+}
+
+/// Restores a `Detector` from bytes written by `write_state`.
+@inline
+pub fn Detector.from_state(bytes: [u8]) -> Detector {
+    let owners: [u8; 32] = [0; 32]
+    for i in 0..32u64 { owners[i] = bytes[42 + i] }
+    Detector {
+        languages: LanguageSet { lo: std.bytes.load_u64_le(bytes, 0), hi: std.bytes.load_u64_le(bytes, 8) & 0xfffu64 }
+        minimum_relative_distance: std.f64.from_bits(std.bytes.load_u64_le(bytes, 16))
+        is_low_accuracy_mode_enabled: bytes[24] != 0
+        is_built_from_one_language: bytes[25] != 0
+        unigram_languages: LanguageSet { lo: std.bytes.load_u64_le(bytes, 26), hi: std.bytes.load_u64_le(bytes, 34) & 0xfffu64 }
+        alphabet_owners: owners
+    }
+}
+
 // ── Public API ─────────────────────────────────────────────────────────────────────────────────
 
 /// The most likely language, or `.None` when it can't be told reliably.
@@ -165,13 +195,22 @@ priv fn Detector.confidence_values(d: Detector, models: Models, text: [u8], lang
     } else {
         // Sorting whole numbers is faster than sorting values with a comparison function. The language
         // takes the place of the lowest seven bits, so values that differ only there are put right below.
-        let keys: Vec<u64> = Vec.with_capacity(languages.len())
+        let keys: [u64; 76] = [0; 76]
+        let count: u64 = 0
         for i in 0..LANGUAGE_COUNT {
-            if values[i] > 0.0 { keys.push((~std.f64.to_bits(values[i]) & ~127u64) | i) }
+            if values[i] > 0.0 {
+                let key = (~std.f64.to_bits(values[i]) & ~127u64) | i
+                let at = count
+                while at > 0 && keys[at - 1] > key {
+                    keys[at] = keys[at - 1]
+                    at -= 1
+                }
+                keys[at] = key
+                count += 1
+            }
         }
-        keys.sort_u64()
-        for key in keys {
-            let i = key & 127
+        for k in 0..count {
+            let i = keys[k] & 127
             let v = ConfidenceValue { language: ALL_LANGUAGES[i], value: values[i] }
             let at = ranked.len()
             ranked.push(v)
@@ -316,7 +355,9 @@ fn Detector.detect_with_rules(d: Detector, text: [u8], words: [Span], languages:
     let japanese = Language.Japanese.index()
 
     for word in words {
-        if next < word.from { next = std.bytes.find_non_ascii(text, word.from, text.len()) }
+        if next < word.from {
+            next = if text[word.from] >= 0x80 { word.from } else { std.bytes.find_non_ascii(text, word.from, text.len()) }
+        }
         let hits = LanguageSet.empty()
         let at = next
         while at < word.to {
@@ -370,7 +411,9 @@ fn Detector.filter_by_rules(_d: Detector, text: [u8], words: [Span], languages: 
     let next = std.bytes.find_non_ascii(text, 0, text.len())
 
     for word in words {
-        if next < word.from { next = std.bytes.find_non_ascii(text, word.from, text.len()) }
+        if next < word.from {
+            next = if text[word.from] >= 0x80 { word.from } else { std.bytes.find_non_ascii(text, word.from, text.len()) }
+        }
         if next >= word.to {
             // Words consist of letters, and all ASCII letters are Latin.
             alphabet_counts[latin] = alphabet_counts[latin] + (word.to - word.from).to_u32()
@@ -431,6 +474,21 @@ fn Detector.filter_by_rules(_d: Detector, text: [u8], words: [Span], languages: 
 
 // ── Mixed-language text ────────────────────────────────────────────────────────────────────────
 
+/// Trims leading and trailing ASCII non-letter bytes (`< 0x80` and not `A-Z`/`a-z`). None of
+/// those bytes are letters, script characters, or cased, so stripping them preserves detection.
+@inline
+@overflow(wrap)
+priv fn trim_ascii_span(text: [u8], s: Span) -> Span {
+    let lo = s.from
+    let hi = s.to
+    while lo < hi && text[lo] < 0x80 && ((text[lo] | 0x20) - 0x61) >= 26 { lo += 1 }
+    while hi > lo && text[hi - 1] < 0x80 && ((text[hi - 1] | 0x20) - 0x61) >= 26 { hi -= 1 }
+    Span { from: lo, to: hi }
+}
+
+@derive(Copy)
+priv struct Keyed { idx: u64, span: Span }
+
 priv fn Detector.detect_sections(d: Detector, models: Models, text: [u8]) -> Vec<DetectionResult> {
     let results: Vec<DetectionResult> = []
     let words = find_words(text)
@@ -438,9 +496,24 @@ priv fn Detector.detect_sections(d: Detector, models: Models, text: [u8]) -> Vec
 
     let languages = LanguageSet.empty()
     if d.detect_language_from(models, text, d.languages) is .Some(l) { languages.insert(l) }
-    for word in words {
-        if unicode.count(word.slice(text)) < 5 { continue }
-        if d.detect_language_from(models, word.slice(text), d.languages) is .Some(l) { languages.insert(l) }
+    if words.len() >= 16 {
+        let long_words: Vec<Span> = Vec.with_capacity(words.len())
+        for word in words {
+            if unicode.count(word.slice(text)) >= 5 { long_words.push(word) }
+        }
+        long_words.sort_unstable_by() { a, b => std.bytes.cmp(a.slice(text), b.slice(text)) }
+        for i in 0..long_words.len() {
+            if languages == d.languages { break }
+            let slice = long_words[i].slice(text)
+            if i > 0 && std.bytes.eq(slice, long_words[i - 1].slice(text)) { continue }
+            if d.detect_language_from(models, slice, d.languages) is .Some(l) { languages.insert(l) }
+        }
+    } else {
+        for word in words {
+            if languages == d.languages { break }
+            if unicode.count(word.slice(text)) < 5 { continue }
+            if d.detect_language_from(models, word.slice(text), d.languages) is .Some(l) { languages.insert(l) }
+        }
     }
     if languages.len() == 1 && languages.first() is .Some(language) {
         results.push(DetectionResult { start_index: 0, end_index: text.len(), word_count: words.len(), language })
@@ -452,9 +525,26 @@ priv fn Detector.detect_sections(d: Detector, models: Models, text: [u8]) -> Vec
     let word_count: u64 = 0
     let current: Option<Language> = .None
     let sections = find_sections(text)
+    let detected: Vec<Option<Language>> = []
+    let use_sorted = sections.len() >= 16
+    if use_sorted {
+        let keyed: Vec<Keyed> = Vec.with_capacity(sections.len())
+        for i in 0..sections.len() { keyed.push(Keyed { idx: i, span: trim_ascii_span(text, sections[i]) }) }
+        keyed.sort_unstable_by() { a, b => std.bytes.cmp(a.span.slice(text), b.span.slice(text)) }
+        detected = Vec.filled(sections.len(), Option<Language>.None)
+        let last: Option<Language> = .None
+        for k in 0..keyed.len() {
+            let cur = keyed[k]
+            let slice = cur.span.slice(text)
+            if k == 0 || !std.bytes.eq(slice, keyed[k - 1].span.slice(text)) {
+                last = d.detect_language_from(models, slice, languages)
+            }
+            detected[cur.idx] = last
+        }
+    }
     for i in 0..sections.len() {
         let section = sections[i]
-        let language = d.detect_language_from(models, section.slice(text), languages)
+        let language = if use_sorted { detected[i] } else { d.detect_language_from(models, section.slice(text), languages) }
         if i == 0 || current.is_none() && language.is_some() { current = language }
         if language is .Some(l) && current is .Some(c) && l != c {
             results.push(DetectionResult { start_index: start, end_index: end, word_count, language: c })

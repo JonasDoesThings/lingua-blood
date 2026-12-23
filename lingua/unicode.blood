@@ -70,7 +70,7 @@ priv fn lower_scalar(c: u32) -> u32 {
     if lo < LOWER_FROM.len() && LOWER_FROM[lo] == c { LOWER_TO[lo] } else { c }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn push_scalar(mut out: std.bytes.Bytes, c: u32) {
     if c < 0x80 { out.push_byte(c.to_u8()) }

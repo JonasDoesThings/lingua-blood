@@ -79,6 +79,10 @@ pub fn find_words(text: [u8]) -> Vec<Span> {
     words
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn is_ascii_space(b: u8) -> bool { b == 0x20 || (b - 0x09) < 5 }
+
 @inline
 priv fn is_section_letter(c: u32, p: u16) -> bool { p & unicode.LETTER != 0 || c == 0x27 || c == 0x2d }
 
@@ -88,31 +92,74 @@ pub fn next_section(text: [u8], at: u64) -> Option<Span> {
     let i = at
     let n = text.len()
     while i < n {
-        let c = unicode.decode(text, i)
-        let p = unicode.properties(c.value)
-        if p & unicode.SPACE != 0 { i += c.len; continue }
-        let end = i + c.len
-        if p & unicode.SCRIPT != 0 { end = script_end(text, i, c.len, p) }
-        else if is_section_letter(c.value, p) {
-            while end < n {
-                let d = unicode.decode(text, end)
-                if !is_section_letter(d.value, unicode.properties(d.value)) { break }
-                end += d.len
+        let b = text[i]
+        let end: u64 = 0
+        if b < 0x80 {
+            if is_ascii_space(b) { i += 1; continue }
+            if is_ascii_letter(b) || b == 0x27 || b == 0x2d {
+                end = i + 1
+                while end < n {
+                    let nb = text[end]
+                    if nb < 0x80 {
+                        if !is_ascii_letter(nb) && nb != 0x27 && nb != 0x2d { break }
+                        end += 1
+                    } else {
+                        let d = unicode.decode(text, end)
+                        if !is_section_letter(d.value, unicode.properties(d.value)) { break }
+                        end += d.len
+                    }
+                }
+            } else {
+                i += 1
+                from = i
+                continue
             }
         } else {
-            i = end
-            from = end
-            continue
+            let c = unicode.decode(text, i)
+            let p = unicode.properties(c.value)
+            if p & unicode.SPACE != 0 { i += c.len; continue }
+            end = i + c.len
+            if p & unicode.SCRIPT != 0 { end = script_end(text, i, c.len, p) }
+            else if is_section_letter(c.value, p) {
+                while end < n {
+                    let nb = text[end]
+                    if nb < 0x80 {
+                        if !is_ascii_letter(nb) && nb != 0x27 && nb != 0x2d { break }
+                        end += 1
+                    } else {
+                        let d = unicode.decode(text, end)
+                        if !is_section_letter(d.value, unicode.properties(d.value)) { break }
+                        end += d.len
+                    }
+                }
+            } else {
+                i = end
+                from = end
+                continue
+            }
         }
         while end < n {
-            let d = unicode.decode(text, end)
-            if unicode.properties(d.value) & (unicode.NUMBER | unicode.PUNCTUATION) == 0 { break }
-            end += d.len
+            let nb = text[end]
+            if nb < 0x80 {
+                if is_ascii_space(nb) || is_ascii_letter(nb) { break }
+                if unicode.properties(nb.to_u32()) & (unicode.NUMBER | unicode.PUNCTUATION) == 0 { break }
+                end += 1
+            } else {
+                let d = unicode.decode(text, end)
+                if unicode.properties(d.value) & (unicode.NUMBER | unicode.PUNCTUATION) == 0 { break }
+                end += d.len
+            }
         }
         while end < n {
-            let d = unicode.decode(text, end)
-            if unicode.properties(d.value) & unicode.SPACE == 0 { break }
-            end += d.len
+            let nb = text[end]
+            if nb < 0x80 {
+                if !is_ascii_space(nb) { break }
+                end += 1
+            } else {
+                let d = unicode.decode(text, end)
+                if unicode.properties(d.value) & unicode.SPACE == 0 { break }
+                end += d.len
+            }
         }
         return .Some(Span { from, to: end })
     }
@@ -120,7 +167,7 @@ pub fn next_section(text: [u8], at: u64) -> Option<Span> {
 }
 
 pub fn find_sections(text: [u8]) -> Vec<Span> {
-    let sections: Vec<Span> = []
+    let sections: Vec<Span> = Vec.with_capacity(text.len() / 6 + 4)
     let at: u64 = 0
     while next_section(text, at) is .Some(s) {
         sections.push(s)

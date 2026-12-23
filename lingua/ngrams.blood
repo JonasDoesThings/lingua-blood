@@ -112,6 +112,10 @@ fn Windows.none() -> Windows { Windows { narrow: [], wide: [], coding: Coding { 
 
 fn Windows.is_empty(w: Windows) -> bool { w.narrow.is_empty() && w.wide.is_empty() }
 
+/// Threshold above which `Windows.of` deduplicates in chunks so peak memory scales with distinct
+/// ngrams rather than total text length.
+priv const CHUNK_THRESHOLD: u64 = 65536
+
 /// Windows of `size` characters, or fewer at the end of a word but not fewer than `least`. `text` is
 /// in lowercase and the words consist of letters.
 fn Windows.of(text: [u8], words: [Span], size: u64, least: u64) -> Windows requires least >= 1 && least <= size && size <= MAX_NGRAM_LENGTH {
@@ -121,11 +125,19 @@ fn Windows.of(text: [u8], words: [Span], size: u64, least: u64) -> Windows requi
     let width = 32 - (high - low + 1).leading_zeros().to_u64()
     if width * MAX_NGRAM_LENGTH <= 64 {
         w.coding = Coding { base: low - 1, width }
-        w.fill_narrow(text, words, size, least)
-        w.narrow.sort_u64()
+        if text.len() > CHUNK_THRESHOLD {
+            w.fill_narrow_chunked(text, words, size, least)
+        } else {
+            w.fill_narrow(text, words, size, least)
+            w.narrow.sort_u64()
+        }
     } else {
-        w.fill_wide(text, words, size, least)
-        w.wide.sort_unstable()
+        if text.len() > CHUNK_THRESHOLD {
+            w.fill_wide_chunked(text, words, size, least)
+        } else {
+            w.fill_wide(text, words, size, least)
+            w.wide.sort_unstable()
+        }
     }
     w
 }
@@ -170,6 +182,84 @@ priv fn Windows.fill_narrow(mut w: Windows, text: [u8], words: [Span], size: u64
             at -= c.len
         }
     }
+}
+
+@overflow(wrap)
+priv fn dedup_sorted_u64(mut v: Vec<u64>) {
+    if v.len() <= 1 { return }
+    let write: u64 = 1
+    for i in 1..v.len() {
+        if v[i] != v[write - 1] {
+            v[write] = v[i]
+            write += 1
+        }
+    }
+    v.truncate(write)
+}
+
+@overflow(wrap)
+priv fn dedup_sorted_wide(mut v: Vec<Wide>) {
+    if v.len() <= 1 { return }
+    let write: u64 = 1
+    for i in 1..v.len() {
+        if v[i] != v[write - 1] {
+            v[write] = v[i]
+            write += 1
+        }
+    }
+    v.truncate(write)
+}
+
+@overflow(wrap)
+priv fn Windows.fill_narrow_chunked(mut w: Windows, text: [u8], words: [Span], size: u64, least: u64) {
+    let Coding { base, width } = w.coding
+    let all = 0xffff_ffff_ffff_ffffu64
+    let kept = all << (64 - width * size)
+    let needed = (all << (64 - width)) >> (width * (least - 1))
+    let limit: u64 = CHUNK_THRESHOLD
+    w.narrow.reserve(limit)
+    for word in words {
+        let bits: u64 = 0
+        let at = word.to
+        while at > word.from {
+            let c = unicode.decode_before(text, at)
+            bits = (((c.value - base).to_u64() << (64 - width)) | (bits >> width)) & kept
+            if bits & needed != 0 { w.narrow.push(bits) }
+            at -= c.len
+        }
+        if w.narrow.len() >= limit {
+            w.narrow.sort_u64()
+            dedup_sorted_u64(mut w.narrow)
+            if w.narrow.len() * 2 > limit { limit = w.narrow.len() * 2 }
+        }
+    }
+    w.narrow.sort_u64()
+    dedup_sorted_u64(mut w.narrow)
+}
+
+@overflow(wrap)
+priv fn Windows.fill_wide_chunked(mut w: Windows, text: [u8], words: [Span], size: u64, least: u64) {
+    let limit: u64 = CHUNK_THRESHOLD
+    w.wide.reserve(limit)
+    for word in words {
+        let chars: [u64; 5] = [0; 5]
+        let n: u64 = 0
+        let at = word.to
+        while at > word.from {
+            let c = unicode.decode_before(text, at)
+            chars = [c.value.to_u64(), chars[0], chars[1], if size > 3 { chars[2] } else { 0 }, if size > 4 { chars[3] } else { 0 }]
+            n += 1
+            if n >= least { w.wide.push(Wide { head: (chars[0] << 43) | (chars[1] << 22) | (chars[2] << 1), tail: (chars[3] << 43) | (chars[4] << 22) }) }
+            at -= c.len
+        }
+        if w.wide.len() >= limit {
+            w.wide.sort_unstable()
+            dedup_sorted_wide(mut w.wide)
+            if w.wide.len() * 2 > limit { limit = w.wide.len() * 2 }
+        }
+    }
+    w.wide.sort_unstable()
+    dedup_sorted_wide(mut w.wide)
 }
 
 @overflow(wrap)
