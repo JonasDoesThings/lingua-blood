@@ -11,6 +11,8 @@ export interface DetectionResult {
 }
 export class LanguageDetectorBuilder {
   private constructor();
+  free(): void;
+  [Symbol.dispose](): void;
   static fromAllLanguages(): LanguageDetectorBuilder;
   static fromAllSpokenLanguages(): LanguageDetectorBuilder;
   static fromAllLanguagesWithArabicScript(): LanguageDetectorBuilder;

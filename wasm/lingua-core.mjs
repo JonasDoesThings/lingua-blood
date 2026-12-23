@@ -120,9 +120,18 @@ export function attach(instance) {
       static fromISOCodes6391(...isoCodes) { return new LanguageDetectorBuilder(TOKEN, lookUp(byIso1, isoCodes)); }
       static fromISOCodes6393(...isoCodes) { return new LanguageDetectorBuilder(TOKEN, lookUp(byIso3, isoCodes)); }
 
+      get #liveLanguages() {
+        if (!this.#languages) throw new Error("this builder has been freed");
+        return this.#languages;
+      }
+
+      free() {
+        this.#languages = undefined;
+      }
+
       // lingua-rs changes the builder itself and returns a copy of it.
       #copy() {
-        const copy = new LanguageDetectorBuilder(TOKEN, this.#languages);
+        const copy = new LanguageDetectorBuilder(TOKEN, this.#liveLanguages);
         copy.#distance = this.#distance;
         copy.#isLowAccuracy = this.#isLowAccuracy;
         return copy;
@@ -145,7 +154,7 @@ export function attach(instance) {
       build() {
         let lo = 0n;
         let hi = 0n;
-        for (const i of this.#languages) {
+        for (const i of this.#liveLanguages) {
           if (i < 64) lo |= 1n << BigInt(i);
           else hi |= 1n << BigInt(i - 64);
         }
@@ -227,7 +236,10 @@ export function attach(instance) {
         return wasm.lingua_confidence_of(this.#live, models.at, models.size, at, inputLength, index);
       }
     }
-    if (Symbol.dispose) LanguageDetector.prototype[Symbol.dispose] = LanguageDetector.prototype.free;
+    if (Symbol.dispose) {
+      LanguageDetectorBuilder.prototype[Symbol.dispose] = LanguageDetectorBuilder.prototype.free;
+      LanguageDetector.prototype[Symbol.dispose] = LanguageDetector.prototype.free;
+    }
 
     return { LanguageDetectorBuilder, LanguageDetector };
   }

@@ -43,6 +43,21 @@ fn SpanSet.collect(mut s: SpanSet, text: [u8], words: [Span], length: u64) requi
     }
 }
 
+/// A window at every character, capped at five characters and at the word end.
+/// Every shorter ngram is a prefix of one of these windows, including at the tail.
+fn SpanSet.collect_windows(mut s: SpanSet, text: [u8], words: [Span]) {
+    s.collect(text, words, MAX_NGRAM_LENGTH)
+    for word in words {
+        let from = word.to
+        for _ in 1..MAX_NGRAM_LENGTH {
+            if from == word.from { break }
+            from = unicode.step_back(text, from)
+            s.insert(text, Span { from, to: word.to })
+        }
+    }
+    s.sort(text)
+}
+
 fn SpanSet.sort(mut s: SpanSet, text: [u8]) {
     s.spans.sort_unstable_by { a, b => std.bytes.cmp(a.slice(text), b.slice(text)) }
     s.lcps.clear()

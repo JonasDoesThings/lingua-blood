@@ -3,16 +3,25 @@ import json, sys
 texts = json.load(open(sys.argv[1]))
 n = bad_one = bad_multi = bad_order = bad_cv = 0
 worst_abs = worst_rel = 0.0; shown = 0
-with open(sys.argv[2]) as fa, open(sys.argv[3]) as fb:
-    la, lb = fa.read().split("\n")[:-1], fb.read().split("\n")[:-1]
-assert len(la) == len(lb) == len(texts), (len(la), len(lb), len(texts))
-for t, x, y in zip(texts, la, lb):
+# Stream both JSONL files. The full corpus produces several hundred MB per engine.
+def rows():
+    with open(sys.argv[2]) as fa, open(sys.argv[3]) as fb:
+        for i, t in enumerate(texts, 1):
+            x, y = fa.readline(), fb.readline()
+            if not x or not y:
+                raise ValueError(f"missing result at line {i}")
+            yield t, x, y
+        if fa.readline() or fb.readline():
+            raise ValueError(f"expected only {len(texts)} results")
+
+for t, x, y in rows():
     n += 1
     a, b = json.loads(x), json.loads(y)
     why = []
     if a["one"] != b["one"]: bad_one += 1; why.append(f"one {a['one']} {b['one']}")
     if a["multi"] != b["multi"]: bad_multi += 1; why.append(f"multi {a['multi']} {b['multi']}")
     va, vb = dict(map(tuple, a["cv"])), dict(map(tuple, b["cv"]))
+    if len(va) != len(a["cv"]) or len(vb) != len(b["cv"]): bad_cv += 1; why.append("duplicate language")
     if va.keys() != vb.keys(): bad_cv += 1; why.append(f"keys {len(va)} {len(vb)}")
     else:
         d = max((abs(va[k] - vb[k]) for k in va), default=0.0)

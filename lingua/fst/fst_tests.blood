@@ -66,3 +66,30 @@ test "empty fst and longest prefix lookup" {
     assert f.get_longest_prefix("äbc") == f.get("äb")
     assert f.get_longest_prefix("äx") == f.get("ä")
 }
+
+test "reopening a map preserves its key count" {
+    let file = build(["a", "ab", "abc"])
+    let f = Fst.open(file.view_of())?
+    let again = Fst.reopen(file.view_of(), f.version_number(), f.root_address())
+    assert again.len() == 3
+}
+
+test "version one has no index for wide nodes" {
+    // A root with 40 single-byte keys, each pointing to the empty final node.
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(1)
+    bytes.push_u64_le(0)
+    for _ in 0..40 { bytes.push_byte(0) }
+    for i in 0..40 { bytes.push_byte((104 - i).to_u8()) }
+    bytes.push_byte(0x10)
+    bytes.push_byte(40)
+    let root = bytes.len() - 1
+    bytes.push_u64_le(40)
+    bytes.push_u64_le(root)
+    let f = Fst.open(bytes.view_of())?
+    for key in ["A", "H", "I", "h"] {
+        assert f.get(key) == .Some(0)
+        assert f.contains(key)
+    }
+    assert !f.contains("i")
+}

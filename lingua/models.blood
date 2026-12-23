@@ -38,6 +38,7 @@ pub fn Models.from_bytes(bytes: [u8]) -> Models fails { ModelError } {
     if bytes.len() < index_end || std.bytes.load_u64_le(bytes, 0) != PACK_MAGIC { fail .NotAPack }
     let languages = std.bytes.load_u32_le(bytes, 8)
     if languages.to_u64() != LANGUAGE_COUNT { fail .WrongLanguageCount { got: languages } }
+    if std.bytes.load_u32_le(bytes, 12) != 3 { fail .NotAPack }
     let m = Models { bytes }
     for l in ALL_LANGUAGES { for k in ALL_MODEL_KINDS {
         let (at, len) = m.range(l, k)
@@ -69,7 +70,7 @@ pub fn Models.open(m: Models, l: Language, kind: ModelKind) -> Option<fst.Fst> {
     try { .Some(fst.Fst.open(bytes)?) } catch { fst.FormatError.TooShort { .. } | fst.FormatError.Version { .. } | fst.FormatError.Size { .. } => .None }
 }
 
-/// Where an opened model is, so that using it again skips the index, header and footer.
+/// The position and root of an opened model in the pack.
 @derive(Copy)
 struct OpenModel { at: u64, len: u64, version: u64, root: u64 }
 
@@ -79,9 +80,12 @@ struct ModelTable { entries: Vec<Option<OpenModel>> }
 fn ModelTable.new() -> ModelTable { ModelTable { entries: Vec.filled(LANGUAGE_COUNT * 3, Option<OpenModel>.None) } }
 
 fn ModelTable.load(mut t: ModelTable, m: Models, l: Language, kind: ModelKind) {
+    let i = l.index() * 3 + kind.tag().to_u64()
     if m.open(l, kind) is .Some(f) {
         let (at, len) = m.range(l, kind)
-        t.entries[l.index() * 3 + kind.tag().to_u64()] = .Some(OpenModel { at, len, version: f.version_number(), root: f.root_address() })
+        t.entries[i] = .Some(OpenModel { at, len, version: f.version_number(), root: f.root_address() })
+    } else {
+        t.entries[i] = .None
     }
 }
 
@@ -89,7 +93,12 @@ fn ModelTable.load(mut t: ModelTable, m: Models, l: Language, kind: ModelKind) {
 @inline
 fn ModelTable.find(t: ModelTable, m: Models, l: Language, kind: ModelKind) -> Option<fst.Fst> {
     match t.entries[l.index() * 3 + kind.tag().to_u64()] {
-        .Some(o) => .Some(fst.Fst.reopen(m.bytes[o.at..o.at + o.len], o.version, o.root))
+        .Some(o) => {
+            // Callers can supply a different pack from the one used to build the detector.
+            let (at, len) = m.range(l, kind)
+            if at != o.at || len != o.len || std.bytes.load_u64_le(m.bytes, at) != o.version { return m.open(l, kind) }
+            .Some(fst.Fst.reopen(m.bytes[at..at + len], o.version, o.root))
+        }
         .None => m.open(l, kind)
     }
 }
@@ -103,28 +112,35 @@ pub fn ModelFile.open(path: str) -> ModelFile needs { std.sys.Fs } fails { std.s
 
 pub fn ModelFile.models(f: ModelFile) -> Models fails { ModelError } { Models.from_bytes(f.map.view_of())? }
 
-pub fn ModelFile.close(move f: ModelFile) {
+/// Releases the mapping and reports whether the operating system unmapped it.
+pub fn ModelFile.try_close(move f: ModelFile) -> bool {
     let ModelFile { map } = move f
-    try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => () }
+    try { std.ReadMap.close(move map)?; true } catch { std.os.Errno { .. } => false }
 }
+
+/// Best-effort cleanup for `defer`. Use `try_close` to check the result.
+pub fn ModelFile.close(move f: ModelFile) { let _ = ModelFile.try_close(move f) }
 
 /// Builds a pack from a `language-models` directory of lingua-rs (`<dir>/<iso code>/models/*.fst`).
 pub fn pack_models(dir: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
-    let index = std.bytes.Bytes.new()
-    index.push_u64_le(PACK_MAGIC)
-    index.push_u32_le(LANGUAGE_COUNT.to_u32())
-    index.push_u32_le(3)
-    let body_at = PACK_INDEX + LANGUAGE_COUNT * 48
-    let body = std.bytes.Bytes.new()
+    let pack = std.bytes.Bytes.new()
+    pack.push_u64_le(PACK_MAGIC)
+    pack.push_u32_le(LANGUAGE_COUNT.to_u32())
+    pack.push_u32_le(3)
+    // Reserve the index first so the entire body never needs a second buffer.
+    pack.resize(PACK_INDEX + LANGUAGE_COUNT * 48, 0)
+    let entry = PACK_INDEX
     for l in ALL_LANGUAGES { for k in ALL_MODEL_KINDS {
-        let code = std.text.ascii_lower_str(l.iso_code_639_1().name())
+        let code = l.iso_code_639_1().name()
         let path = "$dir/$code/models/${k.file_name()}"
-        while (body_at + body.len()) % 16 != 0 { body.push_byte(0) }
-        let at = body_at + body.len()
-        if std.sys.Fs.exists(path)? { std.sys.Fs.read_into(path, mut body)? }
-        index.push_u64_le(at)
-        index.push_u64_le(body_at + body.len() - at)
+        while pack.len() % 16 != 0 { pack.push_byte(0) }
+        let at = pack.len()
+        if std.sys.Fs.exists(path)? { std.sys.Fs.read_into(path, mut pack)? }
+        let size = pack.len() - at
+        let record = pack.slice_mut(entry, entry + 16)
+        std.bytes.store_u64_le_slice(mut record, 0, at)
+        std.bytes.store_u64_le_slice(mut record, 8, size)
+        entry += 16
     } }
-    index.push_bytes(body)
-    index
+    pack
 }

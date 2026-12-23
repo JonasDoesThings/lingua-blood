@@ -24,12 +24,15 @@ ja Japanese \p{Hiragana}\p{Katakana}\p{Han}
 hi Hindi \p{L}
 tr Turkish \p{L}
 LANGUAGES
-diff -r "$tmp"/{rust,blood}/testdata && echo "test data files: identical"
+diff -r "$tmp"/{rust,blood}/testdata
+echo "test data files: identical"
 
 mkdir -p "$tmp"/{rust,blood}/{common,unique}
 $writer mostcommon "$tmp/rust/common" 25 German,Russian,Japanese,Hindi,Turkish
 out/lingua-cli mostcommon "$data" "$tmp/blood/common" 25 German,Russian,Japanese,Hindi,Turkish
-diff -r "$tmp"/{rust,blood}/common && echo "most common ngrams: identical"
+diff -r "$tmp"/{rust,blood}/common
+echo "most common ngrams: identical"
 $writer unique "$data" "$tmp/rust/unique"
 out/lingua-cli unique out/models.bin "$tmp/blood/unique"
-diff -r "$tmp"/{rust,blood}/unique && echo "unique ngrams: identical"
+diff -r "$tmp"/{rust,blood}/unique
+echo "unique ngrams: identical"

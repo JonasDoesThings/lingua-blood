@@ -53,6 +53,24 @@ const failures = {
   "distance NaN": (m) => m.LanguageDetectorBuilder.fromAllLanguages().withMinimumRelativeDistance(NaN),
   "unknown language": (m) => m.LanguageDetectorBuilder.fromAllLanguages().build().computeLanguageConfidence("text", "Klingon"),
 };
+test("disposing a builder leaves its copies and detectors usable", () => {
+  for (const { LanguageDetectorBuilder } of [rust, blood]) {
+    const builder = LanguageDetectorBuilder.fromLanguages("German", "English");
+    const copy = builder.withMinimumRelativeDistance(0.1);
+    const detector = builder.build();
+    builder.free();
+    assert.throws(() => builder.build());
+    assert.throws(() => builder.withPreloadedLanguageModels());
+    const other = copy.build();
+    if (Symbol.dispose) copy[Symbol.dispose]();
+    else copy.free();
+    assert.throws(() => copy.build());
+    for (const d of [detector, other]) {
+      assert.equal(d.detectLanguageOf("Guten Morgen zusammen"), "German");
+      d.free();
+    }
+  }
+});
 test("errors match", () => {
   for (const [name, f] of Object.entries(failures)) {
     const a = outcome(() => f(rust)), b = outcome(() => f(blood));

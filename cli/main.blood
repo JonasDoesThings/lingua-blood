@@ -12,9 +12,13 @@ namespace lingua.cli
 @derive(Copy)
 pub struct Usage { pub at: u64 }
 
+@derive(Copy)
+struct RebuildError {}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         try { run(std.os.args())?; 0 } catch {
+            RebuildError { .. } => complain("model rebuild failed")
             Usage { .. } => complain("usage: pack | detect | golden | bench (see cli/main.blood)")
             std.sys.IoError { .. } => complain("cannot read or write a file")
             lingua.ModelError.NotAPack => complain("not a model pack")
@@ -41,7 +45,7 @@ fn complain(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln
 
 fn arg(args: [str], i: u64) -> str fails { Usage } { if i < args.len() { args[i].clone() } else { fail Usage { at: i } } }
 
-fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, std.sys.IoError, std.Malformed, std.json.Bad, lingua.ModelError, lingua.BuilderError, lingua.writer.WriterError, std.os.Errno } {
+fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, RebuildError, std.sys.IoError, std.Malformed, std.json.Bad, lingua.ModelError, lingua.BuilderError, lingua.writer.WriterError, std.os.Errno } {
     let command = arg(args, 0)?
     if command == "pack" {
         let pack = lingua.pack_models(arg(args, 1)?)?
@@ -56,7 +60,9 @@ fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, std.s
         return lingua.writer.write_most_common_ngrams(arg(args, 1)?, arg(args, 2)?, set, parse(arg(args, 3)?)?)?
     }
     let file = lingua.ModelFile.open(arg(args, 1)?)?
-    defer lingua.ModelFile.close(move file)
+    defer {
+        if !lingua.ModelFile.try_close(move file) { std.sys.Stdio.eprintln("could not unmap the model pack") }
+    }
     let models = file.models()?
     if command == "detect" {
         let detector = lingua.DetectorBuilder.from_all_languages().with_hash_key(std.crypto.SipKey.random()?).build(models)
@@ -92,11 +98,14 @@ fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, std.s
 fn parse(s: str) -> u64 fails { Usage } { std.num.parse_u64(s) ?? fail Usage { at: 0 } }
 
 /// Streams every model through the FST writer. The result must equal the file the fst crate wrote.
-fn rebuild(models: lingua.Models) needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn rebuild(models: lingua.Models) needs { std.sys.Stdio } fails { RebuildError, std.sys.IoError } {
     let same: u64 = 0
     let different: u64 = 0
     for l in lingua.ALL_LANGUAGES { for k in lingua.ALL_MODEL_KINDS {
-        let .Some(f) = models.open(l, k) else { continue }
+        let .Some(f) = models.open(l, k) else {
+            if models.file(l, k).is_some() { fail RebuildError {} }
+            continue
+        }
         let b = lingua.fst.Builder.new()
         let s = f.cursor()
         while s.next(f) { if k == .Ngrams { b.insert(s.key(), s.value()) ?? () } else { b.add(s.key()) ?? () } }
@@ -107,6 +116,7 @@ fn rebuild(models: lingua.Models) needs { std.sys.Stdio } fails { std.sys.IoErro
         }
     } }
     std.sys.Stdio.write_out("$same models rebuilt byte for byte, $different differ\n")?
+    if different != 0 || same == 0 { fail RebuildError {} }
 }
 
 fn parse_languages(names: str) -> Vec<lingua.Language> fails { Usage } {

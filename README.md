@@ -2,9 +2,7 @@
 
 Language detection for 76 languages, for Blood, Node.js and browsers.
 
-A port of [lingua-rs](https://github.com/pemistahl/lingua-rs) 1.9.0 (commit 3fd2c23) to
-[Blood](https://github.com/anomalyco/blood) 0.0.19. It answers with the same languages, text ranges and
-word counts; confidence values agree to within 1e-12.
+A port of [lingua-rs](https://github.com/pemistahl/lingua-rs) 1.9.0 (commit 3fd2c23) to [Blood](https://github.com/anomalyco/blood) 0.0.19. On all 225,790 texts from the upstream test data, both accuracy modes returned the same languages, text ranges and word counts as Rust. Confidence values agreed within 1e-12.
 
 | Folder | What it is |
 |---|---|
@@ -20,19 +18,25 @@ word counts; confidence values agree to within 1e-12.
 ## Results
 
 <!-- dev/bench/report.py -->
-WebAssembly in Node.js 24.15.0, with all 76 languages and 600 support tickets, emails and subject lines:
+We measured confidence values for 600 subject lines, support tickets and emails across all 76 languages. Times are in milliseconds per text in high accuracy mode.
 
-| | Blood port | lingua-rs (`wasm-pack`) |
+| Runtime | Blood median | Rust median | Blood p99 | Rust p99 |
+|---|--:|--:|--:|--:|
+| Node.js 24.15.0 · WebAssembly | 0.55 | 2.33 | 1.78 | 7.51 |
+| Chromium 161.0.8219.4 · WebAssembly | 0.49 | 2.25 | 1.75 | 7.30 |
+| Native · one thread | 0.48 | 2.14 | 1.58 | 7.01 |
+
+| Node.js | Blood port | lingua-rs (`wasm-pack`) |
 |---|--:|--:|
-| Latency per text, p50 | 0.73 ms | 2.40 ms |
-| Latency per text, avg | 0.79 ms | 2.79 ms |
-| Latency per text, p99 | 2.1 ms | 7.8 ms |
-| Loading the module and the models | 47 ms | 122 ms |
+| Average latency per text | 0.62 ms | 2.69 ms |
+| Loading the module and models | 46 ms | 119 ms |
 | First call | 6 ms | 41 ms |
-| Memory of the process | 362 MB | 676 MB |
-| Peak memory | 362 MB | 944 MB |
+| Process RSS after the run | 362 MB | 672 MB |
+| Peak process RSS | 362 MB | 942 MB |
 
-Measured on Apple M1 Pro with macOS 15.8.3. [BENCHMARK.md](BENCHMARK.md) has the full results, also for Chromium and native builds.
+Measured on Apple M1 Pro with macOS 15.8.3. [Full results](BENCHMARK.md) include parallel and low accuracy tests, loading times and memory use.
+
+See the [before-and-after comparison](BENCHMARK.md#ngram-optimization) for the effect of the ngram changes on latency and Node.js memory use.
 <!-- end -->
 
 ## Build
@@ -61,8 +65,7 @@ Importing reads the models synchronously. Each worker thread that imports the mo
 
 ## Use in a browser
 
-Serve `lingua.web.mjs`, `lingua-core.mjs`, `lingua.wasm` (as `application/wasm`) and `models.bin`. As with
-`wasm-pack --target web`, call the default export first:
+Serve `lingua.web.mjs`, `lingua-core.mjs`, `lingua.wasm` (as `application/wasm`) and `models.bin`. Call the default export first, as with `wasm-pack --target web`.
 
 ```js
 import init, { LanguageDetectorBuilder } from "./lingua.web.mjs";
@@ -89,11 +92,10 @@ let language = detector.detect_language_of(models, "languages are awesome")
 ## Where it differs from lingua-rs
 
 - Blood can't embed files, so models come from `models.bin`, and every call takes the `Models` to read from.
-- Languages with equal confidence come in declaration order. lingua-rs orders them by hash, so differently on each run.
+- Blood returns tied languages in declaration order. Rust also sorts by declaration order when it ranks results, but some early returns such as empty input preserve hash iteration order. When all probabilities underflow and several languages tie for the best score, Rust may pick a different winner across runs.
 - The last digits of confidence values vary between runs in lingua-rs, because it adds floats in hash order. Here they don't.
 - The ngram hash table's key is random in Node.js, browsers and the CLI. Blood programs should pass one with `with_hash_key`.
-- Writers fail with an error where lingua-rs panics. Asking for more test lines than the input has
-  takes all lines; lingua-rs never returns. Trained probabilities can differ in the last bit (`ln`).
+- Writers fail with an error where lingua-rs panics. If you request more test lines than the input contains, Blood takes all lines and lingua-rs never returns. Trained probabilities can differ in the last bit (`ln`).
 - Not ported: the Python bindings and the accuracy report tool.
 
 ## Test
@@ -121,5 +123,4 @@ python3 dev/gen/gen_tests.py out/lingua-rs/src/detector.rs lingua/rules_tests.bl
 
 ## License
 
-Apache License 2.0, like lingua-rs by Peter M. Stahl, from which the logic, tables, tests and models come.
-`lingua/fst/` follows the [fst](https://github.com/BurntSushi/fst) crate by Andrew Gallant (MIT or Unlicense).
+Apache License 2.0, like lingua-rs by Peter M. Stahl, from which the logic, tables, tests and models come. `lingua/fst/` follows the [fst](https://github.com/BurntSushi/fst) crate by Andrew Gallant (MIT or Unlicense).

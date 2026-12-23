@@ -168,6 +168,7 @@ priv fn Detector.confidence_values(d: Detector, models: Models, text: [u8], lang
     if d.is_built_from_one_language { return values }
 
     let filtered = d.filter_by_rules(lowered_text, words, languages)
+    if filtered.is_empty() { return values }
     if filtered.len() == 1 {
         let .Some(language) = filtered.first() else { return values }
         return only(move values, language)
@@ -178,91 +179,59 @@ priv fn Detector.confidence_values(d: Detector, models: Models, text: [u8], lang
     if d.is_low_accuracy_mode_enabled && characters < 3 { return values }
 
     let trigrams_only = characters >= 120 || d.is_low_accuracy_mode_enabled
-    let shortest: u64 = if trigrams_only { 3 } else { 1 }
-    let longest: u64 = if trigrams_only { 3 } else { MAX_NGRAM_LENGTH }
-
-    // `sums[l]` adds up what lingua-rs keeps in one map per ngram length; `first_length` is its
-    // first map, which decides when every probability underflows.
-    let sums: [f64; 76] = [0.0; 76]
-    let first_length: [f64; 76] = [0.0; 76]
-    let unigram_counts: [u32; 76] = [0; 76]
     let seen = SpanSet.new(d.hash_key)
-    for length in shortest..=longest {
-        if characters < length { continue }
-        seen.collect(lowered_text, words, length)
-        if seen.as_slice().is_empty() { continue }
+    if trigrams_only {
+        seen.collect(lowered_text, words, 3)
+        if seen.as_slice().is_empty() { return values }
         seen.sort(lowered_text)
-        let ngrams = seen.as_slice()
-        let lcps = seen.lcps_slice()
-        if length == 1 {
-            for l in ALL_LANGUAGES {
-                if !filtered.has(l) { continue }
-                let .Some(model) = d.models.find(models, l, .Ngrams) else { continue }
-                let count: u32 = 0
-                let sum: f64 = 0.0
-                for u in ngrams {
-                    if model.get(u.slice(lowered_text)) is .Some(bits) {
-                        count += 1
-                        sum += std.f64.from_bits(bits)
-                    }
-                }
-                let idx = l.index()
-                unigram_counts[idx] = count
-                if sum < 0.0 {
-                    sums[idx] = sums[idx] + sum
-                    if length == shortest { first_length[idx] = sum }
-                }
-            }
-        } else {
-            for l in ALL_LANGUAGES {
-                if !filtered.has(l) { continue }
-                let .Some(model) = d.models.find(models, l, .Ngrams) else { continue }
-                let sum = model.sum_sorted_prefixes(lowered_text, ngrams, lcps)
-                if sum < 0.0 {
-                    let idx = l.index()
-                    sums[idx] = sums[idx] + sum
-                    if length == shortest { first_length[idx] = sum }
-                }
-            }
-        }
+    } else {
+        seen.collect_windows(lowered_text, words)
     }
-
-    let probabilities: [f64; 76] = [0.0; 76]
+    let ngrams = seen.as_slice()
+    let lcps = seen.lcps_slice()
     let denominator: f64 = 0.0
-    let is_any_known = false
-    for l in ALL_LANGUAGES {
-        let i = l.index()
-        if !filtered.has(l) { continue }
-        let sum = if unigram_counts[i] != 0 { sums[i] / unigram_counts[i].to_f64() } else { sums[i] }
-        if sum != 0.0 {
-            is_any_known = true
-            probabilities[i] = std.f64.exp(sum)
-            denominator += probabilities[i]
+    let best: Option<Language> = .None
+    let best_sum: f64 = 0.0
+    for v in mut values {
+        if !filtered.has(v.language) { continue }
+        let .Some(model) = d.models.find(models, v.language, .Ngrams) else { continue }
+        let (total, first, count) = if trigrams_only {
+            let sum = model.sum_sorted_prefixes(lowered_text, ngrams, lcps)
+            (sum, sum, 0u32)
+        } else {
+            model.score_windows(lowered_text, ngrams, lcps)
         }
+        if total >= 0.0 { continue }
+        // Rust uses the first ngram length to break ties when every exponential underflows.
+        if first < 0.0 && (best.is_none() || first >= best_sum) {
+            best = .Some(v.language)
+            best_sum = first
+        }
+        v.value = std.f64.exp(if count == 0 { total } else { total / count.to_f64() })
+        denominator += v.value
     }
-    if !is_any_known { return values }
-
     if denominator == 0.0 {
-        // The text is so long that every probability is below the smallest `f64`. The most likely
-        // language gets 1.0 and the others stay at 0.0.
-        let best: Option<Language> = .None
-        let best_sum: f64 = 0.0
-        for l in ALL_LANGUAGES {
-            let sum = first_length[l.index()]
-            if sum < 0.0 && (best.is_none() || sum >= best_sum) { best = .Some(l); best_sum = sum }
-        }
         if best is .Some(language) { return only(move values, language) }
         return values
     }
-    for v in mut values { v.value = probabilities[v.language.index()] / denominator }
+    for v in mut values { v.value = v.value / denominator }
     sort_values(mut values)
     values
 }
 
 /// Gives `language` the confidence 1.0 and moves it to the front.
 priv fn only(move values: Vec<ConfidenceValue>, language: Language) -> Vec<ConfidenceValue> {
-    for v in mut values { if v.language == language { v.value = 1.0 } }
-    sort_values(mut values)
+    // All values are zero and already in declaration order. Preserve that order for ties.
+    for i in 0..values.len() {
+        if values[i].language != language { continue }
+        let j = i
+        while j > 0 {
+            values[j] = values[j - 1]
+            j -= 1
+        }
+        values[0] = ConfidenceValue { language, value: 1.0 }
+        break
+    }
     values
 }
 
@@ -275,46 +244,29 @@ priv fn sort_values(mut values: Vec<ConfidenceValue>) {
 
 // ── Ngram probabilities ────────────────────────────────────────────────────────────────────────
 
-/// Low accuracy mode and single-language detectors: does exactly one language own one of the
-/// ngrams? Longer ngrams go first.
+/// A language qualifies if any eligible ngram matches, regardless of length.
+/// As soon as two qualify, the rules have to break the tie.
 priv fn Detector.detect_with_unique_and_common_ngrams(d: Detector, models: Models, text: [u8], words: [Span]) -> Option<Language> {
-    let found = LanguageSet.empty()
+    let found: Option<Language> = .None
     let seen = SpanSet.new(d.hash_key)
-    let length = MAX_NGRAM_LENGTH
-    while length > 0 {
-        seen.collect(text, words, length)
-        if !seen.as_slice().is_empty() {
-            seen.sort(text)
-            let ngrams = seen.as_slice()
-            let lcps = seen.lcps_slice()
-            for l in ALL_LANGUAGES {
-                if !d.languages.has(l) || found.has(l) { continue }
-                let hit = if length == 1 {
-                    let is_checked = l == .Hindi || l == .Marathi || l == .Japanese && d.is_built_from_one_language || d.languages_with_single_unique_script.has(l)
-                    is_checked && d.has_unique_or_common_ngram(models, text, ngrams, lcps, l)
-                } else if length == 2 {
-                    d.has_any(models, text, ngrams, lcps, l, .UniqueNgrams)
-                } else {
-                    d.has_unique_or_common_ngram(models, text, ngrams, lcps, l)
-                }
-                if hit {
-                    found.insert(l)
-                    if found.len() > 1 { return .None }
-                }
-            }
+    seen.collect_windows(text, words)
+    let windows = seen.as_slice()
+    let lcps = seen.lcps_slice()
+    for l in ALL_LANGUAGES {
+        if !d.languages.has(l) { continue }
+        let unigrams = l == .Hindi || l == .Marathi || l == .Japanese && d.is_built_from_one_language || d.languages_with_single_unique_script.has(l)
+        let hit = if d.models.find(models, l, .UniqueNgrams) is .Some(model) {
+            model.contains_window_prefix(text, windows, lcps, fst.ShortNgrams { unigrams, bigrams: true })
+        } else { false }
+        if !hit && d.is_built_from_one_language && d.models.find(models, l, .MostCommonNgrams) is .Some(common) {
+            hit = common.contains_window_prefix(text, windows, lcps, fst.ShortNgrams { unigrams, bigrams: false })
         }
-        length -= 1
+        if hit {
+            if found.is_some() { return .None }
+            found = .Some(l)
+        }
     }
-    if found.len() == 1 { found.first() } else { .None }
-}
-
-priv fn Detector.has_unique_or_common_ngram(d: Detector, models: Models, text: [u8], ngrams: [Span], lcps: [u8], language: Language) -> bool {
-    d.has_any(models, text, ngrams, lcps, language, .UniqueNgrams) || d.is_built_from_one_language && d.has_any(models, text, ngrams, lcps, language, .MostCommonNgrams)
-}
-
-priv fn Detector.has_any(d: Detector, models: Models, text: [u8], ngrams: [Span], lcps: [u8], language: Language, kind: ModelKind) -> bool {
-    let .Some(model) = d.models.find(models, language, kind) else { return false }
-    model.contains_any_sorted(text, ngrams, lcps)
+    found
 }
 
 // ── Rules ──────────────────────────────────────────────────────────────────────────────────────
