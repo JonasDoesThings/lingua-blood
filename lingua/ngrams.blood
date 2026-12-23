@@ -226,11 +226,11 @@ priv fn Windows.fill_narrow_chunked(mut w: Windows, text: [u8], words: [Span], s
             bits = (((c.value - base).to_u64() << (64 - width)) | (bits >> width)) & kept
             if bits & needed != 0 { w.narrow.push(bits) }
             at -= c.len
-        }
-        if w.narrow.len() >= limit {
-            w.narrow.sort_u64()
-            dedup_sorted_u64(mut w.narrow)
-            if w.narrow.len() * 2 > limit { limit = w.narrow.len() * 2 }
+            if w.narrow.len() >= limit {
+                w.narrow.sort_u64()
+                dedup_sorted_u64(mut w.narrow)
+                if w.narrow.len() * 2 > limit { limit = w.narrow.len() * 2 }
+            }
         }
     }
     w.narrow.sort_u64()
@@ -251,11 +251,11 @@ priv fn Windows.fill_wide_chunked(mut w: Windows, text: [u8], words: [Span], siz
             n += 1
             if n >= least { w.wide.push(Wide { head: (chars[0] << 43) | (chars[1] << 22) | (chars[2] << 1), tail: (chars[3] << 43) | (chars[4] << 22) }) }
             at -= c.len
-        }
-        if w.wide.len() >= limit {
-            w.wide.sort_unstable()
-            dedup_sorted_wide(mut w.wide)
-            if w.wide.len() * 2 > limit { limit = w.wide.len() * 2 }
+            if w.wide.len() >= limit {
+                w.wide.sort_unstable()
+                dedup_sorted_wide(mut w.wide)
+                if w.wide.len() * 2 > limit { limit = w.wide.len() * 2 }
+            }
         }
     }
     w.wide.sort_unstable()
