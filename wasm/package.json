@@ -1,6 +1,6 @@
 {
   "name": "@jonasdoesthings/lingua-blood",
-  "version": "1.0.0-rc.1",
+  "version": "1.0.0-rc.2",
   "description": "Natural language detection for 76 languages, suitable for short text and mixed-language text. A fast WebAssembly port of lingua-rs with the same JavaScript API and all models included.",
   "keywords": ["language-detection", "language-recognition", "language-processing", "nlp", "lingua", "wasm"],
   "license": "Apache-2.0",

@@ -5,7 +5,7 @@ Language detection for 76 languages, for Node.js and browsers. It works offline 
 This is a WebAssembly port of [lingua-rs](https://github.com/pemistahl/lingua-rs) 1.9.0 with the same JavaScript API as its `wasm-pack` build. All models are included, so the package takes up about 266 MB on disk. The [benchmarks](https://github.com/JonasDoesThings/lingua-blood/blob/main/BENCHMARK.md) compare both.
 
 ```sh
-npm install @jonasdoesthings/lingua-blood
+npm install @jonasdoesthings/lingua-blood@rc
 ```
 
 ## Node.js

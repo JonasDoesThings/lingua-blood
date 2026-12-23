@@ -1,7 +1,7 @@
 /// Natural language detection for short and mixed-language text: a Blood port of lingua-rs 1.9.0.
 Package {
     name: "lingua"
-    version: "1.0.0-rc.1"
+    version: "1.0.0-rc.2"
     src: "."
     caps: [.Fs, .Scheduler, .Random]
 }

@@ -29,7 +29,7 @@ Measured on Apple M1 Pro with macOS 15.8.3. [Full results](BENCHMARK.md) include
 ## Use from Node.js
 
 ```sh
-npm install @jonasdoesthings/lingua-blood
+npm install @jonasdoesthings/lingua-blood@rc
 ```
 
 The package includes all models, 266 MB on disk. Set `LINGUA_MODELS` to load them from another path.
@@ -57,7 +57,7 @@ This downloads 266 MB of models. Detection blocks the thread it runs on, so a we
 ## Use from Blood
 
 ```sh
-blood pkg add github:JonasDoesThings/lingua-blood@v1.0.0-rc.1 --path lingua --caps Fs,Scheduler,Random
+blood pkg add github:JonasDoesThings/lingua-blood@v1.0.0-rc.2 --path lingua --caps Fs,Scheduler,Random
 ```
 
 Create `models.bin` first, as shown under [Build](#build).
@@ -86,7 +86,9 @@ let language = detector.detect_language_of(models, "languages are awesome")
 ## Build
 
 ```sh
-git clone --depth 1 https://github.com/pemistahl/lingua-rs out/lingua-rs
+git init out/lingua-rs
+git -C out/lingua-rs fetch --depth 1 https://github.com/pemistahl/lingua-rs 3fd2c23ef4704cf18bfe58ed55f62c3a77592826
+git -C out/lingua-rs checkout --detach FETCH_HEAD
 blood build lingua.cli.main --release -o out/lingua-cli
 out/lingua-cli pack out/lingua-rs/language-models out/models.bin     # 266 MB, one index shared by all languages
 out/lingua-cli detect out/models.bin "languages are awesome"
