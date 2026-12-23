@@ -1,0 +1,95 @@
+/// Configures and creates a `Detector`.
+namespace lingua
+
+
+@derive(Copy, Eq, Show)
+pub enum BuilderError { MissingLanguage, MinimumRelativeDistance }
+
+pub fn BuilderError.message(e: BuilderError) -> view str {
+    match e {
+        .MissingLanguage => "LanguageDetector needs at least 1 language to choose from"
+        .MinimumRelativeDistance => "Minimum relative distance must lie in between 0.0 and 0.99"
+    }
+}
+
+@derive(Copy)
+pub struct DetectorBuilder {
+    priv languages: LanguageSet
+    priv minimum_relative_distance: f64
+    priv is_every_language_model_preloaded: bool
+    priv is_low_accuracy_mode_enabled: bool
+    priv hash_key: std.crypto.SipKey
+}
+
+pub fn DetectorBuilder.from_set(languages: LanguageSet) -> DetectorBuilder fails { BuilderError } {
+    if languages.is_empty() { fail .MissingLanguage }
+    DetectorBuilder.of(languages)
+}
+
+priv fn DetectorBuilder.of(languages: LanguageSet) -> DetectorBuilder {
+    DetectorBuilder { languages, minimum_relative_distance: 0.0, is_every_language_model_preloaded: false, is_low_accuracy_mode_enabled: false, hash_key: std.crypto.SipKey.from_bytes([0u8; 16]) }
+}
+
+pub fn DetectorBuilder.from_all_languages() -> DetectorBuilder { DetectorBuilder.of(Language.all()) }
+pub fn DetectorBuilder.from_all_spoken_languages() -> DetectorBuilder { DetectorBuilder.of(Language.all_spoken_ones()) }
+pub fn DetectorBuilder.from_all_languages_with_arabic_script() -> DetectorBuilder { DetectorBuilder.of(Language.all_with_arabic_script()) }
+pub fn DetectorBuilder.from_all_languages_with_cyrillic_script() -> DetectorBuilder { DetectorBuilder.of(Language.all_with_cyrillic_script()) }
+pub fn DetectorBuilder.from_all_languages_with_devanagari_script() -> DetectorBuilder { DetectorBuilder.of(Language.all_with_devanagari_script()) }
+pub fn DetectorBuilder.from_all_languages_with_latin_script() -> DetectorBuilder { DetectorBuilder.of(Language.all_with_latin_script()) }
+
+pub fn DetectorBuilder.from_all_languages_without(languages: [Language]) -> DetectorBuilder fails { BuilderError } {
+    DetectorBuilder.from_set(Language.all().without(LanguageSet.of(languages)))?
+}
+
+pub fn DetectorBuilder.from_languages(languages: [Language]) -> DetectorBuilder fails { BuilderError } {
+    DetectorBuilder.from_set(LanguageSet.of(languages))?
+}
+
+pub fn DetectorBuilder.from_iso_codes_639_1(codes: [IsoCode639_1]) -> DetectorBuilder fails { BuilderError } {
+    let set = LanguageSet.empty()
+    for c in codes { set.insert(Language.from_iso_code_639_1(c)) }
+    DetectorBuilder.from_set(set)?
+}
+
+pub fn DetectorBuilder.from_iso_codes_639_3(codes: [IsoCode639_3]) -> DetectorBuilder fails { BuilderError } {
+    let set = LanguageSet.empty()
+    for c in codes { set.insert(Language.from_iso_code_639_3(c)) }
+    DetectorBuilder.from_set(set)?
+}
+
+/// How far the two most likely languages must be apart for `detect_language_of` to answer.
+pub fn DetectorBuilder.with_minimum_relative_distance(b: DetectorBuilder, distance: f64) -> DetectorBuilder fails { BuilderError } {
+    if !(distance >= 0.0 && distance <= 0.99) { fail .MinimumRelativeDistance }
+    DetectorBuilder { minimum_relative_distance: distance, ..b }
+}
+
+/// Reads every page of the models while building, so the first detection doesn't wait for the disk.
+pub fn DetectorBuilder.with_preloaded_language_models(b: DetectorBuilder) -> DetectorBuilder {
+    DetectorBuilder { is_every_language_model_preloaded: true, ..b }
+}
+
+/// Uses trigrams only: faster, but less accurate for short text.
+pub fn DetectorBuilder.with_low_accuracy_mode(b: DetectorBuilder) -> DetectorBuilder {
+    DetectorBuilder { is_low_accuracy_mode_enabled: true, ..b }
+}
+
+/// Keys the hash table that finds repeated ngrams. Give it a random key when strangers write the
+/// text, so they can't prepare ngrams that all collide. The key never changes a result.
+pub fn DetectorBuilder.with_hash_key(b: DetectorBuilder, hash_key: std.crypto.SipKey) -> DetectorBuilder { DetectorBuilder { hash_key, ..b } }
+
+pub fn DetectorBuilder.build(b: DetectorBuilder, models: Models) -> Detector {
+    if b.is_every_language_model_preloaded { let _ = touch_models(models, b.languages).black_box() }
+    Detector.new(models, b.languages, b.minimum_relative_distance, b.is_low_accuracy_mode_enabled, b.hash_key)
+}
+
+@overflow(wrap)
+priv fn touch_models(models: Models, languages: LanguageSet) -> u64 {
+    let sum: u64 = 0
+    for l in ALL_LANGUAGES {
+        if !languages.has(l) { continue }
+        let .Some(bytes) = models.file(l, .Ngrams) else { continue }
+        let at: u64 = 0
+        while at < bytes.len() { sum += bytes[at].to_u64(); at += 4096 }
+    }
+    sum
+}

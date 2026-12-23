@@ -1,0 +1,1 @@
+Workspace { members: ["lingua", "cli", "wasm", "writer"] }

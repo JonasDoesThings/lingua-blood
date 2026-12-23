@@ -1,0 +1,21 @@
+[package]
+name = "reference"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+fst = "0.4.7"
+lingua = { path = "../../out/lingua-rs" }
+regex = "1.13.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+rayon = "1.12.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1

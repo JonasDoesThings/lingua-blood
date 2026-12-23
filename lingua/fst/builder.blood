@@ -1,0 +1,241 @@
+/// Builds minimal FSTs byte for byte like the `fst` crate's `Builder`.
+///
+/// Keys arrive in ascending order, so every node except those on the path of the last key is
+/// final. A frozen node is written unless an equal one is still in the registry, a small cache
+/// of recent nodes. The cache decides which nodes are shared and therefore the bytes of the
+/// file, so its size and eviction order are the crate's.
+namespace lingua.fst
+
+pub const NONE_ADDRESS: u64 = 1
+priv const REGISTRY_ROWS: u64 = 10_000
+
+@derive(Copy, Eq, Show)
+pub enum BuildError { DuplicateKey, OutOfOrder }
+
+@derive(Eq)
+priv struct OpenNode { is_final: bool, final_output: u64, transitions: Vec<Edge> }
+@derive(Copy, Eq)
+priv struct Edge { input: u8, output: u64, addr: u64 }
+/// A node on the path of the last key. `last` is its transition to the next node of the path,
+/// whose address isn't known yet.
+priv struct PathNode { node: OpenNode, last: Option<Pending> }
+@derive(Copy)
+priv struct Pending { input: u8, output: u64 }
+priv struct Cell { addr: u64, node: OpenNode }
+
+pub struct Builder {
+    out: std.bytes.Bytes
+    path: Vec<PathNode>
+    registry: Vec<Cell>
+    last_key: Vec<u8>
+    has_last_key: bool
+    last_addr: u64
+    count: u64
+}
+
+priv fn OpenNode.new(is_final: bool) -> OpenNode { OpenNode { is_final, final_output: 0, transitions: [] } }
+
+pub fn Builder.new() -> Builder {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(FORMAT_VERSION)
+    out.push_u64_le(0)
+    let registry: Vec<Cell> = Vec.with_capacity(REGISTRY_ROWS * 2)
+    for _ in 0..REGISTRY_ROWS * 2 { registry.push(Cell { addr: NONE_ADDRESS, node: OpenNode.new(false) }) }
+    Builder {
+        out
+        path: [PathNode { node: OpenNode.new(false), last: .None }]
+        registry
+        last_key: []
+        has_last_key: false
+        last_addr: NONE_ADDRESS
+        count: 0
+    }
+}
+
+/// Adds a key to a map. Keys must be unique and ascending.
+pub fn Builder.insert(mut b: Builder, key: [u8], value: u64) fails { BuildError } {
+    b.check_order(key, true)?
+    b.add_output(key, value)
+}
+
+/// Adds a key to a set. Repeating a key does nothing.
+pub fn Builder.add(mut b: Builder, key: [u8]) fails { BuildError } {
+    b.check_order(key, false)?
+    b.add_output(key, 0)
+}
+
+priv fn Builder.check_order(mut b: Builder, key: [u8], is_unique: bool) fails { BuildError } {
+    if b.has_last_key {
+        match std.bytes.cmp(key, b.last_key) {
+            .Less => fail .OutOfOrder,
+            .Equal => if is_unique { fail .DuplicateKey },
+            .Greater => {}
+        }
+    }
+    b.has_last_key = true
+    b.last_key.clear()
+    for x in key { b.last_key.push(x) }
+}
+
+priv fn Builder.add_output(mut b: Builder, key: [u8], value: u64) {
+    if key.is_empty() {
+        b.count = 1
+        b.path[0].node.is_final = true
+        b.path[0].node.final_output = value
+        return
+    }
+    let rest = value
+    let shared: u64 = 0
+    while shared < key.len() {
+        let pending = b.path[shared].last
+        let .Some(p) = pending else { break }
+        if p.input != key[shared] { break }
+        let common = if p.output < rest { p.output } else { rest }
+        let surplus = p.output - common
+        rest -= common
+        b.path[shared].last = .Some(Pending { input: p.input, output: common })
+        shared += 1
+        if surplus != 0 { b.path[shared].add_prefix(surplus) }
+    }
+    if shared == key.len() { return }
+    b.count += 1
+    b.freeze_from(shared)
+    let top = b.path.len() - 1
+    b.path[top].last = .Some(Pending { input: key[shared], output: rest })
+    for i in shared + 1..key.len() {
+        b.path.push(PathNode { node: OpenNode.new(false), last: .Some(Pending { input: key[i], output: 0 }) })
+    }
+    b.path.push(PathNode { node: OpenNode.new(true), last: .None })
+}
+
+priv fn PathNode.add_prefix(mut p: PathNode, prefix: u64) {
+    if p.node.is_final { p.node.final_output = p.node.final_output + prefix }
+    for e in mut p.node.transitions { e.output = e.output + prefix }
+    if p.last is .Some(l) { p.last = .Some(Pending { input: l.input, output: l.output + prefix }) }
+}
+
+/// Points the pending transition of a node at `addr`.
+priv fn PathNode.settle(mut p: PathNode, addr: u64) {
+    if p.last is .Some(l) {
+        p.node.transitions.push(Edge { input: l.input, output: l.output, addr })
+        p.last = .None
+    }
+}
+
+/// Writes every node of the path below `depth`.
+priv fn Builder.freeze_from(mut b: Builder, depth: u64) {
+    let addr = NONE_ADDRESS
+    while depth + 1 < b.path.len() {
+        let .Some(p) = b.path.try_pop() else { break }
+        if addr != NONE_ADDRESS { p.settle(addr) }
+        addr = b.compile(p.node)
+    }
+    let top = b.path.len() - 1
+    b.path[top].settle(addr)
+}
+
+@overflow(wrap)
+priv fn registry_row(n: OpenNode) -> u64 {
+    let prime: u64 = 1_099_511_628_211
+    let h: u64 = 14_695_981_039_346_656_037
+    h = (h ^ (if n.is_final { 1u64 } else { 0u64 })) * prime
+    h = (h ^ n.final_output) * prime
+    for e in n.transitions {
+        h = (h ^ e.input.to_u64()) * prime
+        h = (h ^ e.output) * prime
+        h = (h ^ e.addr) * prime
+    }
+    h % REGISTRY_ROWS
+}
+
+/// Address of an equal node, or of this one after writing it.
+priv fn Builder.compile(mut b: Builder, node: OpenNode) -> u64 {
+    if node.is_final && node.transitions.is_empty() && node.final_output == 0 { return EMPTY_ADDRESS }
+    let at = registry_row(node) * 2
+    if b.registry[at].addr != NONE_ADDRESS && b.registry[at].node == node { return b.registry[at].addr }
+    if b.registry[at + 1].addr != NONE_ADDRESS && b.registry[at + 1].node == node {
+        b.registry.swap(at, at + 1)
+        return b.registry[at].addr
+    }
+    let start = b.out.len()
+    write_node(mut b.out, node, b.last_addr, start)
+    b.last_addr = b.out.len() - 1
+    b.registry[at + 1] = Cell { addr: b.last_addr, node: node.clone() }
+    b.registry.swap(at, at + 1)
+    b.last_addr
+}
+
+pub fn Builder.finish(move b: Builder) -> std.bytes.Bytes {
+    b.freeze_from(0)
+    let root = b.compile(b.path[0].node.clone())
+    b.out.push_u64_le(b.count)
+    b.out.push_u64_le(root)
+    let sum = Crc.new()
+    sum.update(b.out)
+    b.out.push_u32_le(sum.masked())
+    let Builder { out, .. } = move b
+    out
+}
+
+// ── Node encoding ──────────────────────────────────────────────────────────────────────────────
+
+/// Bytes needed for `n`, at least 1.
+priv fn pack_size(n: u64) -> u64 { if n == 0 { 1 } else { (71 - n.leading_zeros()) / 8 } }
+
+@overflow(wrap)
+priv fn push_packed(mut out: std.bytes.Bytes, n: u64, size: u64) {
+    for i in 0..size { out.push_byte(((n >> (8 * i)) & 255).to_u8()) }
+}
+
+priv fn delta(from: u64, to: u64) -> u64 { if to == EMPTY_ADDRESS { EMPTY_ADDRESS } else { from - to } }
+
+/// 1-based rank of a common input byte, or 0 when it has to be stored.
+priv fn common_rank(input: u8) -> u8 {
+    let rank = COMMON_INPUTS[input.to_u64()].to_u64() + 1
+    if rank > 63 { 0 } else { rank.to_u8() }
+}
+
+priv fn write_node(mut out: std.bytes.Bytes, node: OpenNode, last_addr: u64, start: u64) {
+    if node.transitions.len() == 1 && !node.is_final {
+        let e = node.transitions[0]
+        let rank = common_rank(e.input)
+        if e.addr == last_addr && e.output == 0 {
+            if rank == 0 { out.push_byte(e.input) }
+            out.push_byte(0b1100_0000 | rank)
+            return
+        }
+        let osize = if e.output == 0 { 0 } else { pack_size(e.output) }
+        let tsize = pack_size(delta(start, e.addr))
+        push_packed(mut out, e.output, osize)
+        push_packed(mut out, delta(start, e.addr), tsize)
+        out.push_byte(((tsize << 4) | osize).to_u8())
+        if rank == 0 { out.push_byte(e.input) }
+        out.push_byte(0b1000_0000 | rank)
+        return
+    }
+    let n = node.transitions.len()
+    let tsize: u64 = 0
+    let osize = pack_size(node.final_output)
+    let has_outputs = node.final_output != 0
+    for e in node.transitions {
+        tsize = std.num.max(tsize, pack_size(delta(start, e.addr)))
+        osize = std.num.max(osize, pack_size(e.output))
+        if e.output != 0 { has_outputs = true }
+    }
+    if !has_outputs { osize = 0 }
+    if has_outputs {
+        if node.is_final { push_packed(mut out, node.final_output, osize) }
+        for i in 0..n { push_packed(mut out, node.transitions[n - 1 - i].output, osize) }
+    }
+    for i in 0..n { push_packed(mut out, delta(start, node.transitions[n - 1 - i].addr), tsize) }
+    for i in 0..n { out.push_byte(node.transitions[n - 1 - i].input) }
+    if n > INDEX_THRESHOLD {
+        let at = out.len()
+        out.resize(at + 256, 255)
+        for i in 0..n { out.set(at + node.transitions[i].input.to_u64(), (i & 255).to_u8()) }
+    }
+    out.push_byte(((tsize << 4) | osize).to_u8())
+    let few: u8 = if n <= 63 { n.to_u8() } else { 0 }
+    if few == 0 { out.push_byte(if n == 256 { 1 } else { n.to_u8() }) }
+    out.push_byte((if node.is_final { 0b0100_0000u8 } else { 0u8 }) | few)
+}

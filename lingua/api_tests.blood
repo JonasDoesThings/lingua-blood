@@ -1,0 +1,50 @@
+namespace lingua
+
+test "the tables cover every language" {
+    assert LANGUAGE_COUNT == 76
+    assert Language.all().len() == LANGUAGE_COUNT
+    assert Language.all_spoken_ones().len() == LANGUAGE_COUNT - 1
+    for l in ALL_LANGUAGES {
+        assert Language.from_name(l.name()) == .Some(l)
+        assert Language.from_iso_code_639_1(l.iso_code_639_1()) == l
+        assert Language.from_iso_code_639_3(l.iso_code_639_3()) == l
+        assert IsoCode639_1.from_name(l.iso_code_639_1().name()) == .Some(l.iso_code_639_1())
+    }
+    assert Language.from_name("gErMaN") == .Some(.German)
+    assert Language.from_name("Klingon") == .None
+}
+
+test "the builder refuses bad settings" {
+    assert (try { DetectorBuilder.from_languages([])?; false } catch { BuilderError.MissingLanguage => true, BuilderError.MinimumRelativeDistance => false })
+    let b = DetectorBuilder.from_all_languages()
+    for distance in [-0.01f64, 0.991, 0.0 / 0.0] {
+        assert (try { b.with_minimum_relative_distance(distance)?; false } catch { BuilderError.MissingLanguage => false, BuilderError.MinimumRelativeDistance => true })
+    }
+    let _ = b.with_minimum_relative_distance(0.99)?
+}
+
+test "lowercasing follows Rust" {
+    for (text, expected) in [("ΟΔΥΣΣΕΥΣ ΣΑΣ", "οδυσσευς σας"), ("İ", "i̇"), ("ẞ", "ß"), ("aΣ.b", "aσ.b"), ("ÀÉ", "àé"), ("ა", "ა"), ("Σ", "σ")] {
+        let out = std.bytes.Bytes.new()
+        unicode.lowercase(text, mut out)
+        assert (std.text.from_utf8_slice(out.view_of())?) == expected
+    }
+}
+
+test "text without words has no language" {
+    let pack = pack_without_models()
+    let models = Models.from_bytes(pack.view_of())?
+    let d = DetectorBuilder.from_all_languages().build(models)
+    for text in ["", " \n  \t;", "3<856%)§"] {
+        assert d.detect_language_of(models, text) == .None
+        assert d.compute_language_confidence_values(models, text).len() == LANGUAGE_COUNT
+        assert d.detect_multiple_languages_of(models, text).is_empty()
+    }
+}
+
+test "damaged model packs are refused" {
+    let pack = pack_without_models()
+    assert (try { Models.from_bytes(pack.view_of()[0..100])?; false } catch { ModelError.NotAPack => true, _ => false })
+    pack.set(16, 255); pack.set(23, 255)
+    assert (try { Models.from_bytes(pack.view_of())?; false } catch { ModelError.Truncated => true, _ => false })
+}

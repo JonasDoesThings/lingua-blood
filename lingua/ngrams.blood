@@ -1,0 +1,62 @@
+/// Ngrams of one to five characters.
+namespace lingua
+
+pub const MAX_NGRAM_LENGTH: u64 = 5
+
+/// The distinct ngrams of `length` characters inside the words, in order of first appearance.
+/// `words` are spans of `text`; so are the results.
+pub fn create_ngrams(text: [u8], words: [Span], length: u64, key: std.crypto.SipKey) -> Vec<Span> requires length >= 1 && length <= MAX_NGRAM_LENGTH {
+    let seen = SpanSet.new(key)
+    for word in words {
+        let from = word.from
+        let to = word.from
+        let chars: u64 = 0
+        while to < word.to {
+            to += std.text.scalar_len(text[to])
+            chars += 1
+            if chars > length { from += std.text.scalar_len(text[from]) }
+            if chars >= length { seen.insert(text, Span { from, to }) }
+        }
+    }
+    seen.into_spans()
+}
+
+/// A hash set of spans that compares the bytes they cover. It hashes with SipHash-1-3, like Rust's
+/// `HashSet`, so that prepared text can't force collisions when the key is random.
+priv struct SpanSet {
+    spans: Vec<Span>
+    /// Index into `spans` plus one; 0 is free. The length is a power of two.
+    slots: Vec<u32>
+    key: std.crypto.SipKey
+}
+
+priv fn SpanSet.new(key: std.crypto.SipKey) -> SpanSet { SpanSet { spans: [], slots: Vec.filled(256, 0u32), key } }
+
+priv fn SpanSet.into_spans(move s: SpanSet) -> Vec<Span> {
+    let SpanSet { spans, .. } = move s
+    spans
+}
+
+priv fn SpanSet.insert(mut s: SpanSet, text: [u8], span: Span) {
+    if (s.spans.len() + 1) * 2 > s.slots.len() { s.grow(text) }
+    let mask = s.slots.len() - 1
+    let at = s.key.hash13(span.slice(text)) & mask
+    let bytes = span.slice(text)
+    while s.slots[at] != 0 {
+        if std.bytes.eq(s.spans[s.slots[at].to_u64() - 1].slice(text), bytes) { return }
+        at = (at + 1) & mask
+    }
+    s.spans.push(span)
+    s.slots[at] = s.spans.len().to_u32()
+}
+
+priv fn SpanSet.grow(mut s: SpanSet, text: [u8]) {
+    let slots: Vec<u32> = Vec.filled(s.slots.len() * 2, 0u32)
+    let mask = slots.len() - 1
+    for i in 0..s.spans.len() {
+        let at = s.key.hash13(s.spans[i].slice(text)) & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = (i + 1).to_u32()
+    }
+    s.slots = move slots
+}

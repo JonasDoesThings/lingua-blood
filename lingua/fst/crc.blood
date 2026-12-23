@@ -1,0 +1,18 @@
+/// CRC-32C as the `fst` crate uses it for its file checksum.
+namespace lingua.fst
+
+@derive(Copy)
+pub struct Crc { priv sum: u32 }
+
+pub fn Crc.new() -> Crc { Crc { sum: 0 } }
+
+@overflow(wrap)
+pub fn Crc.update(mut c: Crc, bytes: [u8]) {
+    let crc = ~c.sum
+    for b in bytes { crc = CRC32C[((crc & 255) ^ b.to_u32()).to_u64()] ^ (crc >> 8) }
+    c.sum = ~crc
+}
+
+/// The checksum rotated and offset, the way the Snappy frame format stores it.
+@overflow(wrap)
+pub fn Crc.masked(c: Crc) -> u32 { ((c.sum >> 15) | (c.sum << 17)) + 0xa282_ead8 }

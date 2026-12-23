@@ -1,0 +1,353 @@
+/// Writes language models, test data, unique ngrams and most common ngrams.
+///
+/// Where lingua-rs panics, these functions fail with a `WriterError`. Two cases differ on purpose:
+/// asking for more test lines than the input has takes all lines (lingua-rs loops forever), and
+/// ngrams, test sentences and the pack are read from paths, because Blood can't embed files.
+namespace lingua.writer
+
+@derive(Eq, Show)
+pub enum WriterError {
+    PathNotAbsolute { path: str }
+    PathMissing { path: str }
+    NotAFile { path: str }
+    NotADirectory { path: str }
+    BadCharacterClass { class: str }
+    LineTooShort { ngram_length: u64 }
+    TooFewWords
+    NoLanguages
+    NoNgramsWanted
+}
+
+/// Counts the ngrams of one length in the training text.
+priv struct Frequencies { counts: std.Map<str, u32>, total: u32 }
+
+/// Creates `ngrams.fst` in `output_directory` from a UTF-8 text file. `class` is what goes inside
+/// the brackets of a regex character class, `\\p{L}` for example; other ngrams are left out.
+pub fn write_language_model(input_file: str, output_directory: str, class: str) needs { std.sys.Fs } fails { WriterError, std.sys.IoError, std.Malformed } {
+    check_input_file(input_file)?
+    check_output_directory(output_directory)?
+    let text = std.sys.Fs.read_text(input_file)?
+    let model = language_model(text, class)?
+    std.sys.Fs.write("$output_directory/ngrams.fst", model.into_vec())?
+}
+
+/// The bytes of `ngrams.fst` for a training text: `ln P(last character | the ones before it)`.
+pub fn language_model(text: str, class: str) -> std.bytes.Bytes fails { WriterError } {
+    let matcher = compile("[$class]+", class)?
+    let lines: Vec<std.bytes.Bytes> = []
+    let source: [u8] = text
+    for line in line_spans(source) {
+        let raw = line.slice(source)
+        let (from, to) = lingua.unicode.trimmed(raw)
+        if from >= to { continue }
+        let lowered = std.bytes.Bytes.new()
+        lingua.unicode.lowercase(raw, mut lowered)
+        lines.push(move lowered)
+    }
+    let entries: Vec<(str, f64)> = []
+    let lower = Frequencies { counts: std.Map.new(), total: 0 }
+    for n in 1..lingua.MAX_NGRAM_LENGTH + 1 {
+        let current = count_ngrams(lines, n, matcher)?
+        for i in 0..current.counts.len() {
+            let key = current.counts.keys_view()[i].clone()
+            let bytes: [u8] = key
+            let denominator = if n == 1 || lower.counts.is_empty() { current.total } else {
+                let prefix = std.text.from_utf8_slice(bytes[0..lingua.unicode.step_back(bytes, bytes.len())]) ?? ""
+                lower.counts.lookup_str(prefix) ?? current.total
+            }
+            let p = current.counts.values_view()[i].to_f64() / denominator.to_f64()
+            entries.push((key, std.f64.ln(p)))
+        }
+        lower = move current
+    }
+    entries.sort_unstable_by { a, b => std.bytes.cmp(a.0, b.0) }
+    let builder = lingua.fst.Builder.new()
+    for (key, value) in entries { builder.insert(key, std.f64.to_bits(value)) ?? () }
+    builder.finish()
+}
+
+priv fn count_ngrams(lines: [std.bytes.Bytes], n: u64, matcher: regex.Matcher) -> Frequencies fails { WriterError } {
+    let f = Frequencies { counts: std.Map.new(), total: 0 }
+    for i in 0..lines.len() {
+        let line: [u8] = lines[i].view_of()
+        if lingua.unicode.count(line) < n { fail .LineTooShort { ngram_length: n } }
+        for ngram in windows(line, 0, line.len(), n) {
+            let s = std.text.from_utf8_slice(ngram.slice(line)) ?? ""
+            if !matcher.matches(s) { continue }
+            f.counts.update_or_insert(move s, { => 1u32 }, { (mut c: u32) -> () => c += 1 })
+            f.total += 1
+        }
+    }
+    f
+}
+
+/// Every run of `n` characters in `text[from..to]`, from left to right.
+priv fn windows(text: [u8], from: u64, to: u64, n: u64) -> Vec<lingua.Span> {
+    let out: Vec<lingua.Span> = []
+    let end = from
+    for _ in 0..n {
+        if end >= to { return out }
+        end += lingua.unicode.decode(text, end).len
+    }
+    let start = from
+    while true {
+        out.push(lingua.Span { from: start, to: end })
+        if end >= to { break }
+        start += lingua.unicode.decode(text, start).len
+        end += lingua.unicode.decode(text, end).len
+    }
+    out
+}
+
+/// Creates `sentences.txt`, `single-words.txt` and `word-pairs.txt` with up to `maximum_lines` lines.
+/// Sentences are picked at random; words need five characters of `class` in a row.
+pub fn write_test_data(input_file: str, output_directory: str, class: str, maximum_lines: u64) needs { std.sys.Fs, std.sys.Random } fails { WriterError, std.sys.IoError, std.Malformed, std.os.Errno } {
+    check_input_file(input_file)?
+    check_output_directory(output_directory)?
+    let text = std.sys.Fs.read_text(input_file)?
+    let picked = pick_lines(line_spans(text).len(), maximum_lines)?
+    std.sys.Fs.write("$output_directory/sentences.txt", sentences(text, picked).into_vec())?
+    let words = single_words(text, class)?
+    let singles = std.bytes.Bytes.new()
+    for i in 0..std.num.min(words.len(), maximum_lines) { singles.push_bytes(words[i]); singles.push_byte('\n') }
+    std.sys.Fs.write("$output_directory/single-words.txt", singles.into_vec())?
+    std.sys.Fs.write("$output_directory/word-pairs.txt", word_pairs(words, maximum_lines)?.into_vec())?
+}
+
+/// `wanted` different line numbers below `count`, as flags.
+priv fn pick_lines(count: u64, wanted: u64) -> Vec<bool> needs { std.sys.Random } fails { std.os.Errno } {
+    let picked: Vec<bool> = Vec.filled(count, wanted >= count)
+    if wanted >= count { return picked }
+    let left = wanted
+    while left > 0 {
+        let i = std.rand.below(std.rand.Bound(count))?
+        if !picked[i] { picked[i] = true; left -= 1 }
+    }
+    picked
+}
+
+/// The picked lines with runs of whitespace as one space, and without a leading number or quotes.
+pub fn sentences(text: str, picked: [bool]) -> std.bytes.Bytes {
+    let source: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let spans = line_spans(source)
+    for i in 0..spans.len() {
+        if !picked[i] { continue }
+        let line = collapse_whitespace(spans[i].slice(source), 0)
+        let bytes: [u8] = line.view_of()
+        let at: u64 = 0
+        while at < bytes.len() {
+            let c = lingua.unicode.decode(bytes, at)
+            if (lingua.unicode.properties(c.value) & lingua.unicode.DIGIT) == 0 { break }
+            at += c.len
+        }
+        let from = if at > 0 && at < bytes.len() && bytes[at] == ' ' { at + 1 } else { 0 }
+        for j in from..bytes.len() { if bytes[j] != '"' { out.push_byte(bytes[j]) } }
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// Every word of the text, lowercased, that has five characters of `class` in a row.
+pub fn single_words(text: str, class: str) -> Vec<std.bytes.Bytes> fails { WriterError } {
+    let matcher = compile("[$class]{5,}", class)?
+    let source: [u8] = text
+    let words: Vec<std.bytes.Bytes> = []
+    for line in line_spans(source) {
+        let clean = collapse_whitespace(line.slice(source), lingua.unicode.PUNCTUATION | lingua.unicode.NUMBER)
+        let bytes: [u8] = clean.view_of()
+        let from: u64 = 0
+        while from <= bytes.len() {
+            let to = from
+            while to < bytes.len() && bytes[to] != ' ' { to += 1 }
+            let word = std.bytes.Bytes.new()
+            for j in from..to { if bytes[j] != '"' { word.push_byte(bytes[j]) } }
+            let lowered = std.bytes.Bytes.new()
+            lingua.unicode.lowercase(word.view_of(), mut lowered)
+            if regex.is_match(matcher, std.text.from_utf8_slice(lowered.view_of()) ?? "") { words.push(move lowered) }
+            from = to + 1
+        }
+    }
+    words
+}
+
+/// Neighbouring words joined by a space, one pair per line.
+pub fn word_pairs(words: [std.bytes.Bytes], maximum_lines: u64) -> std.bytes.Bytes fails { WriterError } {
+    if words.len() < 2 { fail .TooFewWords }
+    let out = std.bytes.Bytes.new()
+    for i in 0..std.num.min(words.len() / 2, maximum_lines) {
+        out.push_bytes(words[i * 2])
+        out.push_byte(' ')
+        out.push_bytes(words[i * 2 + 1])
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// Copies a line without the characters in the classes `dropped`, then turns each run of
+/// whitespace into one space.
+priv fn collapse_whitespace(line: [u8], dropped: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let is_space = false
+    let at: u64 = 0
+    while at < line.len() {
+        let c = lingua.unicode.decode(line, at)
+        let p = lingua.unicode.properties(c.value)
+        if (p & dropped) == 0 {
+            if (p & lingua.unicode.SPACE) != 0 {
+                if !is_space { out.push_byte(' ') }
+                is_space = true
+            } else {
+                out.push_bytes(line[at..at + c.len])
+                is_space = false
+            }
+        }
+        at += c.len
+    }
+    out
+}
+
+/// Creates `<iso code>/unique-ngrams.fst` for every language: the ngrams no other language has.
+/// Merges the sorted models, so memory stays small.
+pub fn write_unique_ngrams(models: lingua.Models, output_directory: str) needs { std.sys.Fs } fails { WriterError, std.sys.IoError } {
+    check_output_directory(output_directory)?
+    let files = unique_ngrams(models)
+    for i in 0..files.len() {
+        if files[i].is_empty() { continue }
+        store(output_directory, lingua.ALL_LANGUAGES[i], .UniqueNgrams, files[i])?
+    }
+}
+
+/// The unique ngrams of each language as FST bytes, empty where there are none.
+pub fn unique_ngrams(models: lingua.Models) -> Vec<std.bytes.Bytes> {
+    let cursors: Vec<lingua.fst.Cursor> = []
+    let owners: Vec<lingua.Language> = []
+    for l in lingua.ALL_LANGUAGES {
+        if models.open(l, .Ngrams) is .Some(f) { cursors.push(f.cursor()); owners.push(l) }
+    }
+    let live = [advance(models, owners[i], mut cursors, i) for i in 0..cursors.len()]
+    let builders = [lingua.fst.Builder.new() for _ in lingua.ALL_LANGUAGES]
+    let counts: Vec<u64> = Vec.filled(lingua.LANGUAGE_COUNT, 0)
+    let holders: Vec<u64> = []
+    while true {
+        holders.clear()
+        for i in 0..cursors.len() {
+            if !live[i] { continue }
+            if holders.is_empty() { holders.push(i); continue }
+            match std.bytes.cmp(cursors[i].key(), cursors[holders[0]].key()) {
+                .Less => { holders.clear(); holders.push(i) }
+                .Equal => holders.push(i)
+                .Greater => {}
+            }
+        }
+        if holders.is_empty() { break }
+        if holders.len() == 1 {
+            let owner = owners[holders[0]].index()
+            builders[owner].add(cursors[holders[0]].key()) ?? ()
+            counts[owner] = counts[owner] + 1
+        }
+        for i in holders { live[i] = advance(models, owners[i], mut cursors, i) }
+    }
+    let out: Vec<std.bytes.Bytes> = []
+    let i = lingua.LANGUAGE_COUNT
+    while builders.try_pop() is .Some(b) {
+        i -= 1
+        out.push(if counts[i] == 0 { std.bytes.Bytes.new() } else { b.finish() })
+    }
+    out.reverse()
+    out
+}
+
+/// Creates `<iso code>/mostcommon-ngrams.fst` for the given languages from their test sentences in
+/// `<models_directory>/<iso code>/testdata/sentences.txt`.
+pub fn write_most_common_ngrams(models_directory: str, output_directory: str, languages: lingua.LanguageSet, most_common: u64) needs { std.sys.Fs } fails { WriterError, std.sys.IoError, std.Malformed } {
+    check_output_directory(output_directory)?
+    if languages.is_empty() { fail .NoLanguages }
+    if most_common == 0 { fail .NoNgramsWanted }
+    for l in lingua.ALL_LANGUAGES {
+        if !languages.has(l) { continue }
+        let text = std.sys.Fs.read_text("$models_directory/${l.iso_code_639_1().name()}/testdata/sentences.txt")?
+        store(output_directory, l, .MostCommonNgrams, most_common_ngrams(text, l, most_common))?
+    }
+}
+
+/// The `most_common` most frequent ngrams of each length as FST bytes. Ties go to the ngram that sorts first.
+pub fn most_common_ngrams(text: str, language: lingua.Language, most_common: u64) -> std.bytes.Bytes {
+    let bytes: [u8] = text
+    let (from, to) = lingua.unicode.trimmed(bytes)
+    let lowered = std.bytes.Bytes.new()
+    lingua.unicode.lowercase(bytes[from..to], mut lowered)
+    let source: [u8] = lowered.view_of()
+    let words = lingua.find_words(source)
+    let alphabets = [a for a in lingua.ALL_ALPHABETS if language.uses(a)]
+    let chosen: Vec<str> = []
+    for n in 1..lingua.MAX_NGRAM_LENGTH + 1 {
+        let counts: std.Map<str, u32> = std.Map.new()
+        for word in words {
+            for ngram in windows(source, word.from, word.to, n) {
+                for a in alphabets {
+                    if !is_written_in(ngram.slice(source), a) { continue }
+                    counts.update_or_insert(std.text.from_utf8_slice(ngram.slice(source)) ?? "", { => 1u32 }, { (mut c: u32) -> () => c += 1 })
+                }
+            }
+        }
+        let entries = counts.into_entries()
+        entries.sort_unstable_by { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { std.bytes.cmp(a.0, b.0) } }
+        for i in 0..std.num.min(entries.len(), most_common) { chosen.push(entries[i].0.clone()) }
+    }
+    chosen.sort_unstable_by { a, b => std.bytes.cmp(a, b) }
+    let builder = lingua.fst.Builder.new()
+    for key in chosen { builder.add(key) ?? () }
+    builder.finish()
+}
+
+priv fn advance(models: lingua.Models, l: lingua.Language, mut cursors: Vec<lingua.fst.Cursor>, i: u64) -> bool {
+    let .Some(f) = models.open(l, .Ngrams) else { return false }
+    cursors[i].next(f)
+}
+
+priv fn is_written_in(text: [u8], alphabet: lingua.Alphabet) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let c = lingua.unicode.decode(text, at)
+        if !lingua.is_in(lingua.unicode.properties(c.value), alphabet) { return false }
+        at += c.len
+    }
+    true
+}
+
+priv fn store(directory: str, l: lingua.Language, kind: lingua.ModelKind, file: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = "$directory/${l.iso_code_639_1().name()}"
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write("$folder/${kind.file_name()}", file.clone().into_vec())?
+}
+
+/// Lines without their `\n` or `\r\n`. A final line break doesn't start another line.
+priv fn line_spans(text: [u8]) -> Vec<lingua.Span> {
+    let out: Vec<lingua.Span> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let to = from
+        while to < text.len() && text[to] != '\n' { to += 1 }
+        let end = if to < text.len() && to > from && text[to - 1] == '\r' { to - 1 } else { to }
+        out.push(lingua.Span { from, to: end })
+        from = to + 1
+    }
+    out
+}
+
+priv fn compile(pattern: str, class: str) -> regex.Matcher fails { WriterError } {
+    try { regex.Matcher.compile(pattern, regex.CompileOptions {})? } catch { regex.Refused { .. } => fail .BadCharacterClass { class: class.clone() } }
+}
+
+priv fn check_input_file(path: str) needs { std.sys.Fs } fails { WriterError, std.sys.IoError } {
+    if !std.path.is_abs(path) { fail .PathNotAbsolute { path: path.clone() } }
+    if !std.sys.Fs.exists(path)? { fail .PathMissing { path: path.clone() } }
+    if std.sys.Fs.stat(path)?.kind != .File { fail .NotAFile { path: path.clone() } }
+}
+
+priv fn check_output_directory(path: str) needs { std.sys.Fs } fails { WriterError, std.sys.IoError } {
+    if !std.path.is_abs(path) { fail .PathNotAbsolute { path: path.clone() } }
+    if !std.sys.Fs.exists(path)? { fail .PathMissing { path: path.clone() } }
+    if std.sys.Fs.stat(path)?.kind != .Dir { fail .NotADirectory { path: path.clone() } }
+}

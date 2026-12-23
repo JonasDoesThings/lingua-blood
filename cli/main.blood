@@ -1,0 +1,166 @@
+/// lingua.cli pack <language-models dir> <models.bin>
+/// lingua.cli detect <models.bin> <text>
+/// lingua.cli golden <models.bin> <texts.json> <out.jsonl> <high|low> [languages|all] [distance]
+/// lingua.cli bench <models.bin> <texts.json> <out.json> <high|low> <single|parallel> <warmup passes> <passes>
+/// lingua.cli train <text> <out dir> <class>             writes ngrams.fst
+/// lingua.cli testdata <text> <out dir> <class> <lines>  writes sentences, single words and word pairs
+/// lingua.cli unique <models.bin> <out dir>
+/// lingua.cli mostcommon <language-models dir> <out dir> <amount> <languages|all>
+/// lingua.cli rebuild <models.bin>                       re-encodes every model and compares the bytes
+namespace lingua.cli
+
+@derive(Copy)
+pub struct Usage { pub at: u64 }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run(std.os.args())?; 0 } catch {
+            Usage { .. } => complain("usage: pack | detect | golden | bench (see cli/main.blood)")
+            std.sys.IoError { .. } => complain("cannot read or write a file")
+            lingua.ModelError.NotAPack => complain("not a model pack")
+            lingua.ModelError.WrongLanguageCount { .. } => complain("the pack was made for other languages")
+            lingua.ModelError.Truncated => complain("the model pack is cut off")
+            lingua.BuilderError.MissingLanguage | lingua.BuilderError.MinimumRelativeDistance => complain("bad detector settings")
+            std.Malformed { .. } => complain("bad number or text")
+            std.json.Bad { .. } => complain("bad JSON")
+            std.os.Errno { .. } => complain("the system refused a request")
+            _ => complain("the writer refused its input")
+        }
+    }
+}
+
+fn complain(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(message); 1 }
+
+fn arg(args: [str], i: u64) -> str fails { Usage } { if i < args.len() { args[i].clone() } else { fail Usage { at: i } } }
+
+fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, std.sys.IoError, std.Malformed, std.json.Bad, lingua.ModelError, lingua.BuilderError, lingua.writer.WriterError, std.os.Errno } {
+    let command = arg(args, 0)?
+    if command == "pack" {
+        let pack = lingua.pack_models(arg(args, 1)?)?
+        std.sys.Fs.write(arg(args, 2)?, pack.into_vec())?
+        return
+    }
+    if command == "train" { return lingua.writer.write_language_model(arg(args, 1)?, arg(args, 2)?, arg(args, 3)?)? }
+    if command == "testdata" { return lingua.writer.write_test_data(arg(args, 1)?, arg(args, 2)?, arg(args, 3)?, parse(arg(args, 4)?)?)? }
+    if command == "mostcommon" {
+        let names = arg(args, 4)?
+        let set = if names == "all" { lingua.Language.all() } else { lingua.LanguageSet.of(parse_languages(names)?) }
+        return lingua.writer.write_most_common_ngrams(arg(args, 1)?, arg(args, 2)?, set, parse(arg(args, 3)?)?)?
+    }
+    let file = lingua.ModelFile.open(arg(args, 1)?)?
+    defer lingua.ModelFile.close(move file)
+    let models = file.models()?
+    if command == "detect" {
+        let detector = lingua.DetectorBuilder.from_all_languages().with_hash_key(std.crypto.SipKey.random()?).build(models)
+        for v in detector.compute_language_confidence_values(models, arg(args, 2)?) {
+            if v.value > 0.0 { std.sys.Stdio.write_out("${v.language.name()} ${v.value}\n")? }
+        }
+        return
+    }
+    if command == "unique" { return lingua.writer.write_unique_ngrams(models, arg(args, 2)?)? }
+    if command == "rebuild" { return rebuild(models)? }
+    let texts = std.json.decode<Vec<str>>(std.sys.Fs.read_text(arg(args, 2)?)?)?
+    let out_path = arg(args, 3)?
+    let is_low = arg(args, 4)? == "low"
+    if command == "golden" {
+        let names = if args.len() > 5 { args[5].clone() } else { "all" }
+        let builder = if names == "all" { lingua.DetectorBuilder.from_all_languages() } else { lingua.DetectorBuilder.from_languages(parse_languages(names)?)? }
+        if is_low { builder = builder.with_low_accuracy_mode() }
+        if args.len() > 6 { builder = builder.with_minimum_relative_distance(std.num.parse_f64(args[6])?)? }
+        let detector = builder.with_preloaded_language_models().with_hash_key(std.crypto.SipKey.random()?).build(models)
+        let lines = std.tasks.par_map_dynamic(texts, 16) { text => golden(detector, models, text) }
+        let out = std.bytes.Bytes.new()
+        for l in lines { out.push_bytes(l); out.push_byte('\n') }
+        std.sys.Fs.write(out_path, out.into_vec())?
+        return
+    }
+    if command != "bench" { fail Usage { at: 0 } }
+    let is_parallel = arg(args, 5)? == "parallel"
+    let warmup = std.num.parse_u64(arg(args, 6)?) ?? 1
+    let passes = std.num.parse_u64(arg(args, 7)?) ?? 1
+    bench(models, texts, out_path, is_low, is_parallel, warmup, passes, std.crypto.SipKey.random()?)?
+}
+
+fn parse(s: str) -> u64 fails { Usage } { std.num.parse_u64(s) ?? fail Usage { at: 0 } }
+
+/// Streams every model through the FST writer. The result must equal the file the fst crate wrote.
+fn rebuild(models: lingua.Models) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let same: u64 = 0
+    let different: u64 = 0
+    for l in lingua.ALL_LANGUAGES { for k in lingua.ALL_MODEL_KINDS {
+        let .Some(f) = models.open(l, k) else { continue }
+        let b = lingua.fst.Builder.new()
+        let s = f.cursor()
+        while s.next(f) { if k == .Ngrams { b.insert(s.key(), s.value()) ?? () } else { b.add(s.key()) ?? () } }
+        let built = b.finish()
+        if std.bytes.cmp(built.view_of(), f.as_bytes()) == .Equal { same += 1 } else {
+            different += 1
+            std.sys.Stdio.write_out("differs: ${l.name()} ${k.file_name()}\n")?
+        }
+    } }
+    std.sys.Stdio.write_out("$same models rebuilt byte for byte, $different differ\n")?
+}
+
+fn parse_languages(names: str) -> Vec<lingua.Language> fails { Usage } {
+    let out: Vec<lingua.Language> = []
+    for name in names.split(",") {
+        let .Some(l) = lingua.Language.from_name(name) else { fail Usage { at: 5 } }
+        out.push(l)
+    }
+    out
+}
+
+/// One JSON line, in the shape `dev/reference/src/bin/golden.rs` writes. Names are plain ASCII words.
+fn golden(d: lingua.Detector, models: lingua.Models, text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"cv\":[")
+    let sep = ""
+    for v in d.compute_language_confidence_values(models, text) {
+        out.push_str("$sep[\"${v.language.name()}\",${v.value}]")
+        sep = ","
+    }
+    out.push_str("],\"one\":")
+    out.push_str(match d.detect_language_of(models, text) { .Some(l) => "\"${l.name()}\"", .None => "null" })
+    out.push_str(",\"multi\":[")
+    sep = ""
+    for r in d.detect_multiple_languages_of(models, text) {
+        out.push_str("$sep[${r.start_index},${r.end_index},${r.word_count},\"${r.language.name()}\"]")
+        sep = ","
+    }
+    out.push_str("]}")
+    out
+}
+
+/// Times `compute_language_confidence_values`: per call when single-threaded, per pass over all
+/// texts when parallel. `sink` keeps the results alive and lets the harness compare both programs.
+fn bench(models: lingua.Models, texts: [str], out_path: str, is_low: bool, is_parallel: bool, warmup: u64, passes: u64, key: std.crypto.SipKey) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let builder = lingua.DetectorBuilder.from_all_languages().with_preloaded_language_models()
+    if is_low { builder = builder.with_low_accuracy_mode() }
+    let started = std.perf.now_ns()
+    let detector = builder.with_hash_key(key).build(models)
+    let build_ns = std.perf.now_ns() - started
+    let samples: Vec<u64> = Vec.with_capacity(passes * texts.len())
+    let sink: f64 = 0.0
+    for pass in 0..warmup + passes {
+        if is_parallel {
+            let t0 = std.perf.now_ns()
+            let results = detector.compute_language_confidence_values_in_parallel(models, texts)
+            let t1 = std.perf.now_ns()
+            for r in results { sink += r[0].value }
+            if pass >= warmup { samples.push(t1 - t0) }
+        } else {
+            for text in texts {
+                let t0 = std.perf.now_ns()
+                let r = detector.compute_language_confidence_values(models, text)
+                let t1 = std.perf.now_ns()
+                sink += r[0].value
+                if pass >= warmup { samples.push(t1 - t0) }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"build_ns\":$build_ns,\"sink\":$sink,\"samples\":[")
+    for i in 0..samples.len() { if i > 0 { out.push_byte(',') }; out.push_u64(samples[i]) }
+    out.push_str("]}\n")
+    std.sys.Fs.write(out_path, out.into_vec())?
+}

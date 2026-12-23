@@ -1,0 +1,10 @@
+/// Creates lingua's model and test data files from text: a Blood port of lingua-rs' `writer` module.
+Package {
+    name: "lingua.writer"
+    src: "."
+    caps: [.Fs, .Scheduler, .Random]
+    deps: [
+        Dep { name: "lingua", caps: [.Fs, .Scheduler, .Random] }
+        Dep { name: "regex", source: .Blood, caps: [] }
+    ]
+}

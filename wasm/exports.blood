@@ -1,0 +1,117 @@
+/// Exports for JavaScript. Text, models and results cross as regions of linear memory; a detector
+/// crosses as a handle. The host keeps the model pack in memory for as long as it uses detectors.
+namespace lingua.wasm
+
+/// Size of the region `lingua_confidence_values` fills: 76 values, then 76 language numbers.
+pub const CONFIDENCE_BYTES: u64 = 684
+
+/// Checks a model pack. 0 when it can be used.
+@export("lingua_check_models")
+pub fn check_models(models: [u8]) -> u32 {
+    try { lingua.Models.from_bytes(models)?; 0 } catch {
+        lingua.ModelError.NotAPack => 1
+        lingua.ModelError.WrongLanguageCount { .. } => 2
+        lingua.ModelError.Truncated => 3
+    }
+}
+
+/// Writes one line per language: name, ISO 639-1 code, ISO 639-3 code, then a number whose bits
+/// say spoken, Arabic, Cyrillic, Devanagari and Latin script. Returns the length, or 0 if it doesn't fit.
+@export("lingua_languages")
+pub fn languages(mut out: [u8]) -> u32 {
+    let groups = [
+        lingua.Language.all_spoken_ones()
+        lingua.Language.all_with_arabic_script()
+        lingua.Language.all_with_cyrillic_script()
+        lingua.Language.all_with_devanagari_script()
+        lingua.Language.all_with_latin_script()
+    ]
+    let text = std.bytes.Bytes.new()
+    for l in lingua.ALL_LANGUAGES {
+        let bits: u32 = 0
+        for g in 0..groups.len() { if groups[g].has(l) { bits = bits | (1u32 << g.to_u32()) } }
+        text.push_str("${l.name()} ${l.iso_code_639_1().name()} ${l.iso_code_639_3().name()} $bits\n")
+    }
+    if text.len() > out.len() { return 0 }
+    let written: [u8] = text.view_of()
+    for i in 0..written.len() { out[i] = written[i] }
+    text.len().to_u32()
+}
+
+/// Builds a detector for the languages whose bits are set in `lo` and `hi`. Returns its handle,
+/// or 0 when the set is empty, the distance is out of range or `key` isn't 16 bytes long. The key
+/// should be random; see `DetectorBuilder.with_hash_key`.
+@export("lingua_detector_new")
+pub fn detector_new(models: [u8], lo: u64, hi: u64, distance: f64, is_low_accuracy: u32, key: [u8]) -> u64 {
+    if key.len() != 16 { return 0 }
+    let k: [u8; 16] = [0u8; 16]
+    for i in 0..16 { k[i] = key[i] }
+    try {
+        let b = lingua.DetectorBuilder.from_set(lingua.LanguageSet { lo, hi })?.with_minimum_relative_distance(distance)?.with_hash_key(std.crypto.SipKey.from_bytes(k))
+        if is_low_accuracy != 0 { b = b.with_low_accuracy_mode() }
+        std.hot.box_new_shared(b.build(lingua.Models.trusted(models)))
+    } catch { lingua.BuilderError.MissingLanguage | lingua.BuilderError.MinimumRelativeDistance => 0 }
+}
+
+@export("lingua_detector_free")
+pub fn detector_free(handle: u64) { std.hot.box_drop<lingua.Detector>(handle) }
+
+/// Fills `out` with the confidence values, highest first, and returns how many there are.
+@export("lingua_confidence_values")
+pub fn confidence_values(handle: u64, models: [u8], text: [u8], mut out: [u8]) -> u32 {
+    if out.len() < CONFIDENCE_BYTES { return 0 }
+    let owned = std.text.from_utf8_slice(text) ?? ""
+    let values = std.hot.with_box<lingua.Detector, Vec<lingua.ConfidenceValue>>(handle) { d =>
+        d.compute_language_confidence_values(lingua.Models.trusted(models), owned)
+    }
+    for i in 0..values.len() {
+        std.bytes.store_u64_le_slice(mut out, i * 8, std.f64.to_bits(values[i].value))
+        out[608 + i] = values[i].language.index().to_u8()
+    }
+    values.len().to_u32()
+}
+
+/// Confidence of one language, by number.
+@export("lingua_confidence_of")
+pub fn confidence_of(handle: u64, models: [u8], text: [u8], language: u32) -> f64 {
+    let l = lingua.ALL_LANGUAGES[language.to_u64()]
+    let owned = std.text.from_utf8_slice(text) ?? ""
+    std.hot.with_box<lingua.Detector, f64>(handle) { d =>
+        d.compute_language_confidence(lingua.Models.trusted(models), owned, l)
+    }
+}
+
+/// Number of the most likely language, or -1 when it can't be told reliably.
+@export("lingua_detect")
+pub fn detect(handle: u64, models: [u8], text: [u8]) -> i32 {
+    let owned = std.text.from_utf8_slice(text) ?? ""
+    let found = std.hot.with_box<lingua.Detector, Option<lingua.Language>>(handle) { d =>
+        d.detect_language_of(lingua.Models.trusted(models), owned)
+    }
+    match found { .Some(l) => l.index().to_i32(), .None => -1 }
+}
+
+/// Writes one record per section (start, end, word count, language number; `u32` each), with
+/// offsets counted in characters like lingua-rs does for JavaScript. Returns how many there are;
+/// `out` needs 16 bytes per byte of text at most.
+@export("lingua_detect_multiple")
+pub fn detect_multiple(handle: u64, models: [u8], text: [u8], mut out: [u8]) -> u32 {
+    let owned = std.text.from_utf8_slice(text) ?? ""
+    let results = std.hot.with_box<lingua.Detector, Vec<lingua.DetectionResult>>(handle) { d =>
+        d.detect_multiple_languages_of(lingua.Models.trusted(models), owned)
+    }
+    let at: u64 = 0
+    let chars: u64 = 0
+    for i in 0..results.len() {
+        let r = results[i]
+        chars += lingua.unicode.count(text[at..r.start_index])
+        let size = lingua.unicode.count(text[r.start_index..r.end_index])
+        std.bytes.store_u32_le_slice(mut out, i * 16, chars.to_u32())
+        std.bytes.store_u32_le_slice(mut out, i * 16 + 4, (chars + size).to_u32())
+        std.bytes.store_u32_le_slice(mut out, i * 16 + 8, r.word_count.to_u32())
+        std.bytes.store_u32_le_slice(mut out, i * 16 + 12, r.language.index().to_u32())
+        chars += size
+        at = r.end_index
+    }
+    results.len().to_u32()
+}

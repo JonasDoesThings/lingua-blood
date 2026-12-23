@@ -1,0 +1,7 @@
+/// The C ABI that the JavaScript loaders here call: a WebAssembly build of the lingua package.
+Package {
+    name: "lingua.wasm"
+    src: "."
+    deps: [Dep { name: "lingua", caps: [.Fs, .Scheduler, .Random] }]
+    ffi: Ffi { symbols: ["lingua_*"] }
+}

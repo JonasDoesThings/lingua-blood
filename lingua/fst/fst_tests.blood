@@ -1,0 +1,46 @@
+namespace lingua.fst
+
+fn build(keys: [str]) -> std.bytes.Bytes {
+    let b = Builder.new()
+    for i in 0..keys.len() { b.insert(keys[i], i * i * 1000) ?? () }
+    b.finish()
+}
+
+test "a map answers for its keys and nothing else" {
+    let keys = ["", "a", "ab", "abc", "b", "ba", "ä", "日本"]
+    let file = build(keys)
+    let f = Fst.open(file.view_of())?
+    assert f.verify()
+    assert f.len() == keys.len()
+    for i in 0..keys.len() { assert f.get(keys[i]) == .Some(i * i * 1000) }
+    for missing in ["c", "abcd", "日", "bb"] { assert f.get(missing) == .None }
+}
+
+test "a cursor lists the keys in order" {
+    let keys = ["alpha", "alphabet", "beta", "gamma", "gammas"]
+    let file = build(keys)
+    let f = Fst.open(file.view_of())?
+    let c = f.cursor()
+    let i: u64 = 0
+    while c.next(f) {
+        assert (std.text.from_utf8_slice(c.key())?) == keys[i]
+        assert c.value() == i * i * 1000
+        i += 1
+    }
+    assert i == keys.len()
+}
+
+test "the builder refuses keys that are out of order or repeated" {
+    let b = Builder.new()
+    b.insert("b", 1)?
+    assert (try { b.insert("a", 2)?; "accepted" } catch { BuildError.OutOfOrder => "order", BuildError.DuplicateKey => "duplicate" }) == "order"
+    assert (try { b.insert("b", 2)?; "accepted" } catch { BuildError.OutOfOrder => "order", BuildError.DuplicateKey => "duplicate" }) == "duplicate"
+}
+
+test "damaged files are refused" {
+    let file = build(["a", "b"])
+    assert (try { Fst.open(file.view_of()[0..20])?; false } catch { FormatError.TooShort { .. } => true, FormatError.Version { .. } | FormatError.Size { .. } => false })
+    file.set(12, 99)
+    let f = Fst.open(file.view_of())?
+    assert !f.verify()
+}

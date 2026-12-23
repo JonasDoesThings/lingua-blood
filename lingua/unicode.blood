@@ -1,0 +1,152 @@
+/// Character classes and lowercasing, equal to what Rust's `std` and `regex` crate answer.
+/// The tables in `tables/unicode.blood` were dumped from them, code point by code point.
+namespace lingua.unicode
+
+pub const LETTER: u16 = 0x0200
+pub const NUMBER: u16 = 0x0400
+pub const PUNCTUATION: u16 = 0x0800
+pub const SPACE: u16 = 0x1000
+pub const DIGIT: u16 = 0x2000
+pub const CASED: u16 = 0x4000
+pub const CASE_IGNORABLE: u16 = 0x8000
+/// Token script, in bits 5-8. Han, Hiragana and Katakana are always tokens of one character.
+pub const SCRIPT: u16 = 0x01e0
+pub const SCRIPT_HAN: u16 = 0x00a0
+pub const SCRIPT_HIRAGANA: u16 = 0x00e0
+pub const SCRIPT_KATAKANA: u16 = 0x0100
+
+@derive(Copy)
+pub struct Scalar { pub value: u32, pub len: u64 }
+
+/// Decodes the scalar at `at`. The bytes must be valid UTF-8, as every `str` is.
+@inline(always)
+@overflow(wrap)
+pub fn decode(s: [u8], at: u64) -> Scalar {
+    let a = s[at].to_u32()
+    if a < 0x80 { return Scalar { value: a, len: 1 } }
+    let b = (s[at + 1] & 0x3f).to_u32()
+    if a < 0xe0 { return Scalar { value: ((a & 0x1f) << 6) | b, len: 2 } }
+    let c = (s[at + 2] & 0x3f).to_u32()
+    if a < 0xf0 { return Scalar { value: ((a & 0x0f) << 12) | (b << 6) | c, len: 3 } }
+    let d = (s[at + 3] & 0x3f).to_u32()
+    Scalar { value: ((a & 0x07) << 18) | (b << 12) | (c << 6) | d, len: 4 }
+}
+
+/// Start of the scalar that ends before `at`.
+@inline
+@overflow(wrap)
+pub fn step_back(s: [u8], at: u64) -> u64 {
+    let i = at - 1
+    while (s[i] & 0xc0) == 0x80 { i -= 1 }
+    i
+}
+
+/// The property word of a scalar; see `STAGE1` for its layout.
+@inline(always)
+@overflow(wrap)
+pub fn properties(c: u32) -> u16 {
+    let block = if (c >> 7) < STAGE1_LEN { STAGE1[(c >> 7).to_u64()] } else { STAGE1_TAIL }
+    STAGE2[(block.to_u64() << 7) | (c & 127).to_u64()]
+}
+
+/// Lowercases one scalar, except U+0130 and the final sigma rule, which `lowercase` handles.
+priv fn lower_scalar(c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = LOWER_FROM.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if LOWER_FROM[mid] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < LOWER_FROM.len() && LOWER_FROM[lo] == c { LOWER_TO[lo] } else { c }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_scalar(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()) }
+    else if c < 0x800 {
+        out.push_byte((0xc0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xe0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    }
+}
+
+/// Appends the lowercase form of `text`, like Rust's `str::to_lowercase`.
+pub fn lowercase(text: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n = text.len()
+    out.reserve(n)
+    while i < n {
+        let b = text[i]
+        if b < 0x80 {
+            out.push_byte(std.text.ascii_lower(b))
+            i += 1
+            continue
+        }
+        let c = decode(text, i)
+        if c.value == 0x3a3 {
+            push_scalar(mut out, if is_final_sigma(text, i) { 0x3c2 } else { 0x3c3 })
+        } else if c.value == 0x130 {
+            push_scalar(mut out, 0x69)
+            push_scalar(mut out, 0x307)
+        } else {
+            push_scalar(mut out, lower_scalar(c.value))
+        }
+        i += c.len
+    }
+}
+
+/// Unicode's Final_Sigma condition: a cased letter before and none after, skipping case-ignorable
+/// characters on both sides.
+priv fn is_final_sigma(text: [u8], at: u64) -> bool {
+    let before = false
+    let i = at
+    while i > 0 {
+        i = step_back(text, i)
+        let p = properties(decode(text, i).value)
+        if p & CASE_IGNORABLE == 0 { before = p & CASED != 0; break }
+    }
+    if !before { return false }
+    let j = at + 2
+    while j < text.len() {
+        let c = decode(text, j)
+        let p = properties(c.value)
+        if p & CASE_IGNORABLE == 0 { return p & CASED == 0 }
+        j += c.len
+    }
+    true
+}
+
+/// Byte range of `text` without leading and trailing whitespace.
+pub fn trimmed(text: [u8]) -> (u64, u64) {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to {
+        let c = decode(text, from)
+        if properties(c.value) & SPACE == 0 { break }
+        from += c.len
+    }
+    while to > from {
+        let at = step_back(text, to)
+        if properties(decode(text, at).value) & SPACE == 0 { break }
+        to = at
+    }
+    (from, to)
+}
+
+/// How many scalars the UTF-8 text holds.
+@inline
+@overflow(wrap)
+pub fn count(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in text { if (b & 0xc0) != 0x80 { n += 1 } }
+    n
+}

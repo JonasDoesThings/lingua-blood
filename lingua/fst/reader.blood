@@ -1,0 +1,265 @@
+/// Reader for finite state transducers in the format of the Rust `fst` crate 0.4 (versions 1-3).
+/// lingua-rs stores its language models in this format; the port reads the same files unchanged.
+///
+/// A node is addressed by its last byte, the state byte, and is laid out backwards from there:
+///
+///   11iiiiii            one transition to the node written just before, no output
+///   10iiiiii            one transition: output, address delta, sizes byte, input byte
+///   0Fnnnnnn            any number of transitions; F marks a final node
+///
+/// `iiiiii` is the 1-based rank of a common input byte, 0 when the byte is stored separately.
+namespace lingua.fst
+
+/// The node without transitions that is final and has no output.
+pub const EMPTY_ADDRESS: u64 = 0
+/// More transitions than this come with a 256-byte index from input byte to transition.
+pub const INDEX_THRESHOLD: u64 = 32
+pub const FORMAT_VERSION: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum FormatError {
+    TooShort { size: u64 }
+    Version { got: u64 }
+    Size { size: u64 }
+}
+
+/// A read-only map from byte keys to `u64` (or a set, whose values are all 0) over borrowed bytes.
+@derive(Copy)
+pub struct Fst {
+    data: [u8]
+    version: u64
+    root: u64
+    count: u64
+}
+
+/// One decoded node.
+@derive(Copy)
+pub struct Node {
+    pub addr: u64
+    pub is_final: bool
+    /// How many transitions leave this node.
+    pub len: u64
+    pub final_output: u64
+    priv kind: u8
+    /// Address of the input byte region, transition sizes and the node's first byte.
+    priv inputs: u64
+    priv trans_size: u64
+    priv output_size: u64
+    priv end: u64
+}
+
+@derive(Copy)
+pub struct Transition { pub input: u8, pub output: u64, pub addr: u64 }
+
+/// Checks the header and footer, like `fst::Map::new`. It doesn't verify the checksum.
+pub fn Fst.open(data: [u8]) -> Fst fails { FormatError } {
+    let size = data.len()
+    if size < 36 { fail .TooShort { size } }
+    let version = std.bytes.load_u64_le(data, 0)
+    if version == 0 || version > FORMAT_VERSION { fail .Version { got: version } }
+    let end = if version <= 2 { size } else { size - 4 }
+    let root = std.bytes.load_u64_le(data, end - 8)
+    let count = std.bytes.load_u64_le(data, end - 16)
+    let empty_total: u64 = if version <= 2 { 32 } else { 36 }
+    let offset: u64 = if version <= 2 { 17 } else { 21 }
+    if root == EMPTY_ADDRESS && size != empty_total && root + offset != size { fail .Size { size } }
+    if root >= size { fail .Size { size } }
+    Fst { data, version, root, count }
+}
+
+/// Rebuilds a reader from the numbers `Fst.root_address` and `Fst.version_number` returned for
+/// the same bytes, without reading the header and footer again.
+@inline
+pub fn Fst.reopen(data: [u8], version: u64, root: u64) -> Fst { Fst { data, version, root, count: 0 } }
+
+pub fn Fst.root_address(f: Fst) -> u64 { f.root }
+pub fn Fst.version_number(f: Fst) -> u64 { f.version }
+pub fn Fst.len(f: Fst) -> u64 { f.count }
+pub fn Fst.as_bytes(f: Fst) -> [u8] { f.data }
+
+/// Whether the stored checksum matches the bytes. Files older than version 3 have none.
+pub fn Fst.verify(f: Fst) -> bool {
+    if f.version < 3 { return false }
+    let at = f.data.len() - 4
+    let sum = Crc.new()
+    sum.update(f.data[0..at])
+    sum.masked() == std.bytes.load_u32_le(f.data, at)
+}
+
+/// Little-endian integer of `size` bytes (0 to 8) at `at`. Every node is followed by at least the
+/// 20-byte footer, so reading 8 bytes from inside a node stays inside the file.
+@inline(always)
+@overflow(wrap)
+priv fn unpack(data: [u8], at: u64, size: u64) -> u64 {
+    if size == 0 { return 0 }
+    std.bytes.load_u64_le(data, at) & (0xffff_ffff_ffff_ffffu64 >> (64 - 8 * size))
+}
+
+/// The value stored for `key`, or `.None`.
+@overflow(wrap)
+pub fn Fst.get(f: Fst, key: [u8]) -> Option<u64> {
+    let data = f.data
+    let addr = f.root
+    let out: u64 = 0
+    for b in key {
+        if addr == EMPTY_ADDRESS { return .None }
+        let state = data[addr]
+        if state >= 0b1000_0000 {
+            let common = state & 0b0011_1111
+            let stored: u64 = if common == 0 { 1 } else { 0 }
+            let input = if common == 0 { data[addr - 1] } else { COMMON_INPUTS_INV[common.to_u64() - 1] }
+            if input != b { return .None }
+            if state >= 0b1100_0000 {
+                addr = addr - stored - 1
+            } else {
+                let sizes_at = addr - stored - 1
+                let sizes = data[sizes_at]
+                let tsize = (sizes >> 4).to_u64()
+                let osize = (sizes & 15).to_u64()
+                let end = sizes_at - tsize - osize
+                out += unpack(data, end, osize)
+                let delta = unpack(data, end + osize, tsize)
+                addr = if delta == EMPTY_ADDRESS { EMPTY_ADDRESS } else { end - delta }
+            }
+        } else {
+            let few = (state & 0b0011_1111).to_u64()
+            let sizes_at = if few == 0 { addr - 2 } else { addr - 1 }
+            let n = if few != 0 { few } else { wide_count(data[addr - 1]) }
+            let sizes = data[sizes_at]
+            let tsize = (sizes >> 4).to_u64()
+            let osize = (sizes & 15).to_u64()
+            let i: u64 = n
+            let inputs_end = sizes_at
+            if n > INDEX_THRESHOLD && f.version >= 2 {
+                inputs_end = sizes_at - 256
+                i = data[inputs_end + b.to_u64()].to_u64()
+            } else {
+                let at = sizes_at - n
+                while at < sizes_at {
+                    if data[at] == b { i = sizes_at - at - 1; break }
+                    at += 1
+                }
+            }
+            if i >= n { return .None }
+            let trans = inputs_end - n
+            let outputs = trans - n * tsize
+            let final_size = if state >= 0b0100_0000 { osize } else { 0 }
+            let end = outputs - n * osize - final_size
+            out += unpack(data, outputs - (i + 1) * osize, osize)
+            let delta = unpack(data, trans - (i + 1) * tsize, tsize)
+            addr = if delta == EMPTY_ADDRESS { EMPTY_ADDRESS } else { end - delta }
+        }
+    }
+    if addr == EMPTY_ADDRESS { return .Some(out) }
+    let state = data[addr]
+    if state >= 0b1000_0000 || state < 0b0100_0000 { return .None }
+    .Some(out + f.node(addr).final_output)
+}
+
+@inline
+pub fn Fst.contains(f: Fst, key: [u8]) -> bool { f.get(key).is_some() }
+
+/// A transition count that didn't fit the state byte. 1 stands for 256, since a node with a
+/// single transition never stores its count.
+@inline
+priv fn wide_count(stored: u8) -> u64 { if stored == 1 { 256 } else { stored.to_u64() } }
+
+/// Decodes the node at `addr`.
+pub fn Fst.node(f: Fst, addr: u64) -> Node {
+    let data = f.data
+    if addr == EMPTY_ADDRESS {
+        return Node { addr, is_final: true, len: 0, final_output: 0, kind: 0, inputs: 0, trans_size: 0, output_size: 0, end: 0 }
+    }
+    let state = data[addr]
+    let low = (state & 0b0011_1111).to_u64()
+    let stored: u64 = if low == 0 { 1 } else { 0 }
+    let kind = state >> 6
+    if kind == 3 {
+        return Node { addr, is_final: false, len: 1, final_output: 0, kind, inputs: addr - 1, trans_size: 0, output_size: 0, end: addr - stored }
+    }
+    let sizes_at = addr - stored - 1
+    let sizes = data[sizes_at]
+    let tsize = (sizes >> 4).to_u64()
+    let osize = (sizes & 15).to_u64()
+    if kind == 2 {
+        return Node { addr, is_final: false, len: 1, final_output: 0, kind, inputs: addr - 1, trans_size: tsize, output_size: osize, end: sizes_at - tsize - osize }
+    }
+    let n = if low != 0 { low } else { wide_count(data[addr - 1]) }
+    let index: u64 = if n > INDEX_THRESHOLD && f.version >= 2 { 256 } else { 0 }
+    let is_final = kind == 1
+    let final_size = if is_final { osize } else { 0 }
+    let end = sizes_at - index - n - n * tsize - n * osize - final_size
+    Node { addr, is_final, len: n, final_output: unpack(data, end, final_size), kind: 0, inputs: sizes_at - index, trans_size: tsize, output_size: osize, end }
+}
+
+/// Transition `i` of `node`; transitions are sorted by input byte.
+pub fn Fst.transition(f: Fst, node: Node, i: u64) -> Transition requires i < node.len {
+    let data = f.data
+    if node.kind >= 2 {
+        let common = (data[node.addr] & 0b0011_1111).to_u64()
+        let input = if common == 0 { data[node.addr - 1] } else { COMMON_INPUTS_INV[common - 1] }
+        if node.kind == 3 { return Transition { input, output: 0, addr: node.end - 1 } }
+        let delta = unpack(data, node.end + node.output_size, node.trans_size)
+        let to = if delta == EMPTY_ADDRESS { EMPTY_ADDRESS } else { node.end - delta }
+        return Transition { input, output: unpack(data, node.end, node.output_size), addr: to }
+    }
+    let trans = node.inputs - node.len
+    let outputs = trans - node.len * node.trans_size
+    let delta = unpack(data, trans - (i + 1) * node.trans_size, node.trans_size)
+    Transition {
+        input: data[node.inputs - i - 1]
+        output: unpack(data, outputs - (i + 1) * node.output_size, node.output_size)
+        addr: if delta == EMPTY_ADDRESS { EMPTY_ADDRESS } else { node.end - delta }
+    }
+}
+
+priv struct Frame { node: Node, next: u64, output: u64 }
+
+/// Walks the keys of one FST in ascending byte order: `while c.next(fst) { c.key(); c.value() }`.
+/// It holds no bytes of the FST, so cursors can be kept in a `Vec`.
+pub struct Cursor {
+    key: std.bytes.Bytes
+    stack: Vec<Frame>
+    value: u64
+    has_empty_key: bool
+}
+
+/// A cursor before the first key.
+pub fn Fst.cursor(f: Fst) -> Cursor {
+    let root = f.node(f.root)
+    Cursor {
+        key: std.bytes.Bytes.new()
+        stack: [Frame { node: root, next: 0, output: 0 }]
+        value: root.final_output
+        has_empty_key: root.is_final
+    }
+}
+
+pub fn Cursor.key(s: Cursor) -> [u8] { s.key.view_of() }
+pub fn Cursor.value(s: Cursor) -> u64 { s.value }
+
+/// Moves to the next key; `false` after the last one. `f` must be the FST the cursor came from.
+pub fn Cursor.next(mut s: Cursor, f: Fst) -> bool {
+    if s.has_empty_key { s.has_empty_key = false; return true }
+    while s.stack.len() > 0 {
+        let top = s.stack.len() - 1
+        let node = s.stack[top].node
+        let i = s.stack[top].next
+        let before = s.stack[top].output
+        if i >= node.len {
+            s.stack.truncate(top)
+            if top > 0 { s.key.truncate(top - 1) }
+            continue
+        }
+        s.stack[top].next = i + 1
+        let t = f.transition(node, i)
+        let child = f.node(t.addr)
+        s.key.push_byte(t.input)
+        s.stack.push(Frame { node: child, next: 0, output: before + t.output })
+        if child.is_final {
+            s.value = before + t.output + child.final_output
+            return true
+        }
+    }
+    false
+}

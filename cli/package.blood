@@ -1,0 +1,7 @@
+/// Command line around the lingua package: packs models, detects, and runs parity and timing jobs.
+Package {
+    name: "lingua.cli"
+    src: "."
+    entry: "lingua.cli.main"
+    deps: [Dep { name: "lingua", caps: [.Fs, .Scheduler, .Random] }, Dep { name: "lingua.writer", caps: [.Fs, .Scheduler, .Random] }]
+}

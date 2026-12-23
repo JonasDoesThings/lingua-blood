@@ -1,0 +1,127 @@
+/// Languages, their ISO codes and alphabets, and sets of languages.
+namespace lingua
+
+/// A set of languages: one bit per `Language` tag. Iteration follows the declaration order.
+@derive(Copy, Eq)
+pub struct LanguageSet { pub lo: u64, pub hi: u64 }
+
+pub fn LanguageSet.empty() -> LanguageSet { LanguageSet { lo: 0, hi: 0 } }
+
+pub fn LanguageSet.of(languages: [Language]) -> LanguageSet {
+    let set = LanguageSet.empty()
+    for l in languages { set.insert(l) }
+    set
+}
+
+@inline
+pub fn LanguageSet.has(s: LanguageSet, l: Language) -> bool { s.has_index(l.index()) }
+
+@inline(always)
+@overflow(wrap)
+pub fn LanguageSet.has_index(s: LanguageSet, i: u64) -> bool {
+    if i < 64 { (s.lo >> i) & 1 == 1 } else { (s.hi >> (i - 64)) & 1 == 1 }
+}
+
+@inline
+@overflow(wrap)
+pub fn LanguageSet.insert(mut s: LanguageSet, l: Language) {
+    let i = l.index()
+    if i < 64 { s.lo = s.lo | (1u64 << i) } else { s.hi = s.hi | (1u64 << (i - 64)) }
+}
+
+@inline
+pub fn LanguageSet.len(s: LanguageSet) -> u64 { s.lo.popcount() + s.hi.popcount() }
+
+@inline
+pub fn LanguageSet.is_empty(s: LanguageSet) -> bool { s.lo == 0 && s.hi == 0 }
+
+@inline
+pub fn LanguageSet.intersect(a: LanguageSet, b: LanguageSet) -> LanguageSet { LanguageSet { lo: a.lo & b.lo, hi: a.hi & b.hi } }
+
+@inline
+pub fn LanguageSet.without(a: LanguageSet, b: LanguageSet) -> LanguageSet { LanguageSet { lo: a.lo & ~b.lo, hi: a.hi & ~b.hi } }
+
+/// The first language of the set in declaration order.
+pub fn LanguageSet.first(s: LanguageSet) -> Option<Language> {
+    for l in ALL_LANGUAGES { if s.has(l) { return .Some(l) } }
+    .None
+}
+
+pub fn LanguageSet.to_vec(s: LanguageSet) -> Vec<Language> { [l for l in ALL_LANGUAGES if s.has(l)] }
+
+/// Position in the declaration order, from 0.
+@inline(always)
+pub fn Language.index(l: Language) -> u64 { l.tag().to_u64() }
+
+/// Finds a language by its English name, ignoring ASCII case.
+pub fn Language.from_name(name: str) -> Option<Language> {
+    for l in ALL_LANGUAGES { if equals_ignoring_ascii_case(l.name(), name) { return .Some(l) } }
+    .None
+}
+
+pub fn Language.iso_code_639_1(l: Language) -> IsoCode639_1 { ISO_639_1_OF[l.index()] }
+pub fn Language.iso_code_639_3(l: Language) -> IsoCode639_3 { ISO_639_3_OF[l.index()] }
+
+pub fn Language.from_iso_code_639_1(code: IsoCode639_1) -> Language { LANGUAGE_OF_639_1[code.tag().to_u64()] }
+
+pub fn Language.from_iso_code_639_3(code: IsoCode639_3) -> Language { LANGUAGE_OF_639_3[code.tag().to_u64()] }
+
+
+pub fn IsoCode639_1.from_name(name: str) -> Option<IsoCode639_1> {
+    for c in ALL_ISO_CODES_639_1 { if equals_ignoring_ascii_case(c.name(), name) { return .Some(c) } }
+    .None
+}
+
+pub fn IsoCode639_3.from_name(name: str) -> Option<IsoCode639_3> {
+    for c in ALL_ISO_CODES_639_3 { if equals_ignoring_ascii_case(c.name(), name) { return .Some(c) } }
+    .None
+}
+
+priv fn equals_ignoring_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if std.text.ascii_lower(a.byte(i)) != std.text.ascii_lower(b.byte(i)) { return false } }
+    true
+}
+
+/// Whether the language is written in `alphabet`.
+@inline
+@overflow(wrap)
+pub fn Language.uses(l: Language, alphabet: Alphabet) -> bool {
+    ((ALPHABETS_OF[l.index()] >> alphabet.tag().to_u32()) & 1) == 1
+}
+
+/// Characters that only this language uses; empty when there are none.
+pub fn Language.unique_characters(l: Language) -> str { let s: str = UNIQUE_CHARACTERS[l.index()]; "$s" }
+
+pub fn Language.all() -> LanguageSet { LanguageSet.of(ALL_LANGUAGES) }
+
+/// Every language except Latin.
+pub fn Language.all_spoken_ones() -> LanguageSet { Language.all().without(LanguageSet.of([Language.Latin])) }
+
+pub fn Language.all_with(alphabet: Alphabet) -> LanguageSet {
+    let set = LanguageSet.empty()
+    for l in ALL_LANGUAGES { if l.uses(alphabet) { set.insert(l) } }
+    set
+}
+
+pub fn Language.all_with_arabic_script() -> LanguageSet { Language.all_with(.Arabic) }
+pub fn Language.all_with_cyrillic_script() -> LanguageSet { Language.all_with(.Cyrillic) }
+pub fn Language.all_with_devanagari_script() -> LanguageSet { Language.all_with(.Devanagari) }
+pub fn Language.all_with_latin_script() -> LanguageSet { Language.all_with(.Latin) }
+
+/// Languages with exactly one alphabet, which no other language uses.
+pub fn Language.all_with_single_unique_script() -> LanguageSet {
+    let set = LanguageSet.empty()
+    for l in ALL_LANGUAGES {
+        if ALPHABETS_OF[l.index()].popcount() == 1 {
+            for a in ALL_ALPHABETS { if l.uses(a) && a.single_language().is_some() { set.insert(l) } }
+        }
+    }
+    set
+}
+
+/// The language written in this alphabet, when there is only one.
+pub fn Alphabet.single_language(a: Alphabet) -> Option<Language> {
+    let users = Language.all_with(a)
+    if users.len() == 1 { users.first() } else { .None }
+}
