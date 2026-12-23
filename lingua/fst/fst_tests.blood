@@ -49,29 +49,12 @@ test "damaged files are refused" {
     assert (try { Fst.open(bad.view_of())?; false } catch { FormatError.Size { .. } => true, FormatError.TooShort { .. } | FormatError.Version { .. } => false })
 }
 
-test "empty fst and longest prefix lookup" {
+test "an empty map has no keys" {
     let empty = build([])
     let fe = Fst.open(empty.view_of())?
     assert fe.len() == 0
     assert fe.get("a") == .None
     assert !fe.contains("a")
-
-    let keys = ["a", "ab", "abcd", "ä", "äb"]
-    let file = build(keys)
-    let f = Fst.open(file.view_of())?
-    assert f.get_longest_prefix("abc") == f.get("ab")
-    assert f.get_longest_prefix("abcde") == f.get("abcd")
-    assert f.get_longest_prefix("az") == f.get("a")
-    assert f.get_longest_prefix("z") == .None
-    assert f.get_longest_prefix("äbc") == f.get("äb")
-    assert f.get_longest_prefix("äx") == f.get("ä")
-}
-
-test "reopening a map preserves its key count" {
-    let file = build(["a", "ab", "abc"])
-    let f = Fst.open(file.view_of())?
-    let again = Fst.reopen(file.view_of(), f.version_number(), f.root_address())
-    assert again.len() == 3
 }
 
 test "version one has no index for wide nodes" {

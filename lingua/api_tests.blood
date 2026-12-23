@@ -42,80 +42,43 @@ test "text without words has no language" {
     }
 }
 
-test "damaged model packs are refused" {
+fn refusal(bytes: [u8]) -> Option<ModelError> { try { let _ = Models.from_bytes(bytes)?; .None } catch { e => .Some(e) } }
+
+test "damaged and older model packs are refused" {
     let pack = pack_without_models()
-    assert (try { Models.from_bytes(pack.view_of()[0..100])?; false } catch { ModelError.NotAPack => true, ModelError.WrongLanguageCount { .. } | ModelError.Truncated => false })
-    pack.set(12, 2)
-    assert (try { Models.from_bytes(pack.view_of())?; false } catch { ModelError.NotAPack => true, ModelError.WrongLanguageCount { .. } | ModelError.Truncated => false })
+    let size = pack.len()
+    assert refusal(pack.view_of()) == .None
+    for n in [0u64, 8, 15] { assert refusal(pack.view_of()[0..n]) == .Some(.NotAPack) }
+    for n in [16u64, 63, size - 1] { assert refusal(pack.view_of()[0..n]) == .Some(.Truncated) }
+    // The per-language format before the shared index.
+    pack.set(7, 0x31)
+    assert refusal(pack.view_of()) == .Some(.NotAPack)
+    pack.set(7, 0x32)
+    pack.set(8, 75)
+    assert refusal(pack.view_of()) == .Some(.WrongLanguageCount { got: 75 })
+    pack.set(8, 76); pack.set(12, 2)
+    assert refusal(pack.view_of()) == .Some(.NotAPack)
     pack.set(12, 3)
-    pack.set(16, 255); pack.set(23, 255)
-    assert (try { Models.from_bytes(pack.view_of())?; false } catch { ModelError.Truncated => true, ModelError.NotAPack | ModelError.WrongLanguageCount { .. } => false })
+    for at in size - 48..size {
+        let before = pack.view_of()[at]
+        pack.set(at, 255)
+        assert refusal(pack.view_of()).is_some()
+        pack.set(at, before)
+    }
 }
 
-test "a detector reads the supplied pack even after loading another" {
-    let builder = fst.Builder.new()
-    builder.insert("a", std.f64.to_bits(-1.0))?
-    let file = builder.finish()
-    let pack = pack_without_models()
-    let entry = PACK_INDEX + Language.English.index() * 48
-    let at = pack.len()
-    for i in 0..8 {
-        pack.set(entry + i, ((at >> (i * 8)) & 255).to_u8())
-        pack.set(entry + 8 + i, ((file.len() >> (i * 8)) & 255).to_u8())
-    }
-    pack.push_bytes(file)
+test "a detector reads the pack of each call" {
+    let source = ModelSource.new()
+    source.add(.English, .Ngrams, ["a"], -1.0)
+    let pack = pack_of(source)
     let full = Models.from_bytes(pack.view_of())?
     let empty = pack_without_models()
     let missing = Models.from_bytes(empty.view_of())?
-    let detector = DetectorBuilder.from_languages([Language.English, Language.German])?.build(full)
+    let detector = DetectorBuilder.from_languages([Language.English, Language.German])?.with_preloaded_language_models().build(full)
     assert detector.detect_language_of(full, "a") == .Some(.English)
     assert detector.detect_language_of(missing, "a") == .None
     detector.load_language_models(missing)
-    assert detector.detect_language_of(missing, "a") == .None
     assert detector.detect_language_of(full, "a") == .Some(.English)
-}
-
-test "window scoring matches independent lookups at every ngram length" {
-    let builder = fst.Builder.new()
-    let keys = ["a", "abc", "abç", "b", "é", "éä", "éå", "𐐀"]
-    for i in 0..keys.len() { builder.insert(keys[i], std.f64.to_bits(-i.to_f64()))? }
-    let file = builder.finish()
-    let model = fst.Fst.open(file.view_of())?
-    let key = std.crypto.SipKey.from_bytes([0u8; 16])
-    for text in ["a abc abcde abcde abç", "éå éä éæ", "𐐀𐐀𐐀𐐀𐐀𐐀", "abcxyz bb axy axyb axyd", "z"] {
-        let words = find_words(text)
-        let seen = SpanSet.new(key)
-        seen.collect_windows(text, words)
-        let (total, first, count) = model.score_windows(text, seen.as_slice(), seen.lcps_slice())
-        let expected: f64 = 0.0
-        let known: u32 = 0
-        for n in 1..=MAX_NGRAM_LENGTH {
-            for span in create_ngrams(text, words, n, key) {
-                if model.get_longest_prefix(span.slice(text)) is .Some(bits) {
-                    expected += std.f64.from_bits(bits)
-                    if n == 1 { known += 1 }
-                }
-            }
-            if n == 1 { assert first == expected }
-        }
-        assert total == expected
-        assert count == known
-    }
-}
-
-test "unique and common models have different short prefix rules" {
-    let builder = fst.Builder.new()
-    for key in ["a", "éä", "𐐀ab"] { builder.add(key)? }
-    let file = builder.finish()
-    let model = fst.Fst.open(file.view_of())?
-    for (text, length) in [("abc", 1u64), ("éäb", 2), ("𐐀ab", 3)] {
-        let seen = SpanSet.new(std.crypto.SipKey.from_bytes([0u8; 16]))
-        seen.collect_windows(text, find_words(text))
-        let spans = seen.as_slice()
-        let lcps = seen.lcps_slice()
-        assert model.contains_window_prefix(text, spans, lcps, fst.ShortNgrams { unigrams: true, bigrams: true })
-        assert model.contains_window_prefix(text, spans, lcps, fst.ShortNgrams { unigrams: false, bigrams: true }) == (length != 1)
-        assert model.contains_window_prefix(text, spans, lcps, fst.ShortNgrams { unigrams: true, bigrams: false }) == (length != 2)
-        assert model.contains_window_prefix(text, spans, lcps, fst.ShortNgrams { unigrams: false, bigrams: false }) == (length == 3)
-    }
+    detector.unload_language_models()
+    assert detector.detect_language_of(full, "a") == .Some(.English)
 }

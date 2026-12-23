@@ -2,7 +2,7 @@
 ///
 /// Where lingua-rs panics, these functions fail with a `WriterError`. Two cases differ on purpose:
 /// asking for more test lines than the input has takes all lines (lingua-rs loops forever), and
-/// ngrams, test sentences and the pack are read from paths, because Blood can't embed files.
+/// ngrams and test sentences are read from paths, because Blood can't embed files.
 namespace lingua.writer
 
 @derive(Eq, Show)
@@ -208,10 +208,10 @@ priv fn collapse_whitespace(line: [u8], dropped: u16) -> std.bytes.Bytes {
 }
 
 /// Creates `<iso code>/unique-ngrams.fst` for every language: the ngrams no other language has.
-/// Merges the sorted models, so memory stays small.
-pub fn write_unique_ngrams(models: lingua.Models, output_directory: str) needs { std.sys.Fs } fails { WriterError, std.sys.IoError } {
+/// Merges the sorted models in `<models_directory>/<iso code>/models/ngrams.fst`.
+pub fn write_unique_ngrams(models_directory: str, output_directory: str) needs { std.sys.Fs } fails { WriterError, std.sys.IoError, lingua.SourceError } {
     check_output_directory(output_directory)?
-    let files = unique_ngrams(models)
+    let files = unique_ngrams(lingua.ModelSource.read(models_directory)?)
     for i in 0..files.len() {
         if files[i].is_empty() { continue }
         store(output_directory, lingua.ALL_LANGUAGES[i], .UniqueNgrams, files[i])?
@@ -219,13 +219,13 @@ pub fn write_unique_ngrams(models: lingua.Models, output_directory: str) needs {
 }
 
 /// The unique ngrams of each language as FST bytes, empty where there are none.
-pub fn unique_ngrams(models: lingua.Models) -> Vec<std.bytes.Bytes> {
+pub fn unique_ngrams(source: lingua.ModelSource) -> Vec<std.bytes.Bytes> {
     let cursors: Vec<lingua.fst.Cursor> = []
     let owners: Vec<lingua.Language> = []
     for l in lingua.ALL_LANGUAGES {
-        if models.open(l, .Ngrams) is .Some(f) { cursors.push(f.cursor()); owners.push(l) }
+        if source.open(l, .Ngrams) is .Some(f) { cursors.push(f.cursor()); owners.push(l) }
     }
-    let live = [advance(models, owners[i], mut cursors, i) for i in 0..cursors.len()]
+    let live = [advance(source, owners[i], mut cursors, i) for i in 0..cursors.len()]
     let builders = [lingua.fst.Builder.new() for _ in lingua.ALL_LANGUAGES]
     let counts: Vec<u64> = Vec.filled(lingua.LANGUAGE_COUNT, 0)
     let holders: Vec<u64> = []
@@ -246,7 +246,7 @@ pub fn unique_ngrams(models: lingua.Models) -> Vec<std.bytes.Bytes> {
             builders[owner].add(cursors[holders[0]].key()) ?? ()
             counts[owner] = counts[owner] + 1
         }
-        for i in holders { live[i] = advance(models, owners[i], mut cursors, i) }
+        for i in holders { live[i] = advance(source, owners[i], mut cursors, i) }
     }
     let out: Vec<std.bytes.Bytes> = []
     let i = lingua.LANGUAGE_COUNT
@@ -301,8 +301,8 @@ pub fn most_common_ngrams(text: str, language: lingua.Language, most_common: u64
     builder.finish()
 }
 
-priv fn advance(models: lingua.Models, l: lingua.Language, mut cursors: Vec<lingua.fst.Cursor>, i: u64) -> bool {
-    let .Some(f) = models.open(l, .Ngrams) else { return false }
+priv fn advance(source: lingua.ModelSource, l: lingua.Language, mut cursors: Vec<lingua.fst.Cursor>, i: u64) -> bool {
+    let .Some(f) = source.open(l, .Ngrams) else { return false }
     cursors[i].next(f)
 }
 

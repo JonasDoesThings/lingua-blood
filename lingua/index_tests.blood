@@ -1,61 +1,135 @@
 namespace lingua
 
-priv fn add_model(mut pack: std.bytes.Bytes, l: Language, kind: ModelKind, keys: [str], weight: f64) {
+fn ModelSource.add(mut s: ModelSource, l: Language, kind: ModelKind, keys: [str], weight: f64) {
     let builder = fst.Builder.new()
     for i in 0..keys.len() {
         let bits = if kind == .Ngrams { std.f64.to_bits(weight - i.to_f64()) } else { 0 }
         assert (try builder.insert(keys[i], bits)).is_ok()
     }
-    let file = builder.finish()
-    let entry = PACK_INDEX + (l.index() * 3 + kind.tag().to_u64()) * 16
-    pack.put_u64_le(entry, pack.len())
-    pack.put_u64_le(entry + 8, file.len())
-    pack.push_bytes(file)
+    let from = s.bytes.len()
+    s.bytes.push_bytes(builder.finish())
+    s.files[l.index() * 3 + kind.tag().to_u64()] = Span { from, to: s.bytes.len() }
 }
 
-test "shared rows preserve each language's prefix fallback and set membership" {
+/// Empty if the conversion fails, which `Models.from_bytes` then refuses.
+fn pack_of(s: ModelSource) -> std.bytes.Bytes {
     provide { std.sys.MemFs } {
-        let pack = pack_without_models()
-        add_model(mut pack, .English, .Ngrams, ["a", "abc", "abcdx", "abç", "é", "éä"], -1.0)
-        add_model(mut pack, .German, .Ngrams, ["a", "ab", "abcde", "é", "éå"], -2.0)
-        add_model(mut pack, .Zulu, .Ngrams, ["b", "é", "éæ"], -3.0)
-        add_model(mut pack, .English, .UniqueNgrams, ["ax", "xy"], 0.0)
-        add_model(mut pack, .Zulu, .UniqueNgrams, ["xy", "yz"], 0.0)
-        add_model(mut pack, .German, .MostCommonNgrams, ["a", "ab", "abc"], 0.0)
-        let raw = Models.from_bytes(pack)?
-        raw.write_index("test.bin")?
-        let bytes = std.sys.Fs.read("test.bin")?
-        let indexed = Models.from_bytes(bytes)?
-        assert indexed.is_indexed()
-        let builder = DetectorBuilder.from_languages([Language.English, Language.German, Language.Zulu])?
-        let german = DetectorBuilder.from_languages([Language.German])?
-        for b in [builder, builder.with_low_accuracy_mode(), german] {
-            let d = b.with_preloaded_language_models().build(indexed)
-            for text in ["abcde abcdx abç", "abcxyz bb axy axyb axyd", "éå éä éæ", "ax", "yz", "xy", "ax yz", "a", "ab", "abc", "abcdexyz".repeat(16)] {
-                assert d.compute_language_confidence_values(raw, text) == d.compute_language_confidence_values(indexed, text)
-            }
-            d.load_language_models(raw)
-            assert d.compute_language_confidence_values(raw, "abcde") == d.compute_language_confidence_values(indexed, "abcde")
+        try { s.write_pack("models.bin")?; std.bytes.Bytes.from_vec(std.sys.Fs.read("models.bin")?) } catch {
+            std.sys.IoError { .. } | SourceError.NoModels | SourceError.Damaged => std.bytes.Bytes.new()
         }
-        let low = builder.with_low_accuracy_mode().build(indexed)
-        assert low.detect_language_of(indexed, "yz") == .Some(.Zulu)
-        assert low.detect_language_of(indexed, "xy") == .None
-        assert german.build(indexed).detect_language_of(indexed, "ab") == .None
-        assert german.build(indexed).detect_language_of(indexed, "abc") == .Some(.German)
     }
 }
 
-test "shared indexes accept missing models and reject invalid section offsets" {
+/// Enough for the rules.
+fn pack_without_models() -> std.bytes.Bytes { pack_of(ModelSource.new()) }
+
+/// The score of the longest known prefix, looked up in the original file of one language.
+fn longest_prefix(f: fst.Fst, ngram: [u8]) -> Option<f64> {
+    let to = ngram.len()
+    while to > 0 {
+        if f.get(ngram[0..to]) is .Some(bits) { return .Some(std.f64.from_bits(bits)) }
+        to = unicode.step_back(ngram, to)
+    }
+    .None
+}
+
+fn small_source() -> ModelSource {
+    let s = ModelSource.new()
+    s.add(.English, .Ngrams, ["a", "abc", "abcdx", "abç", "é", "éä", "𐐀"], -1.0)
+    s.add(.German, .Ngrams, ["a", "ab", "abcde", "é", "éå"], -2.0)
+    s.add(.Zulu, .Ngrams, ["b", "é", "éæ", "𐐀𐐀"], -3.0)
+    s.add(.English, .UniqueNgrams, ["ax", "xy", "𐐀ab"], 0.0)
+    // "yz" and "zz" have the same owner, so they share a row.
+    s.add(.Zulu, .UniqueNgrams, ["xy", "yz", "zz"], 0.0)
+    s.add(.German, .MostCommonNgrams, ["a", "ab", "abc"], 0.0)
+    s.add(.Hindi, .UniqueNgrams, ["é"], 0.0)
+    s
+}
+
+const TEXTS: [str; 14] = ["abcde abcdx abç", "abcxyz bb axy axyb axyd", "éå éä éæ", "𐐀𐐀𐐀𐐀𐐀𐐀", "𐐀ab", "ax", "yz", "xy", "ax yz", "a", "ab", "abc", "z", "zz"]
+
+test "shared scores match separate lookups in each language's own model" {
+    let source = small_source()
+    let pack = pack_of(source)
+    let index = Models.from_bytes(pack.view_of())?.index(.Ngrams)?
+    let key = std.crypto.SipKey.from_bytes([0u8; 16])
+    for text in TEXTS {
+        let words = find_words(text)
+        for trigrams_only in [false, true] {
+            let seen = SpanSet.new(key)
+            if trigrams_only { seen.collect(text, words, 3); seen.sort(text) } else { seen.collect_windows(text, words) }
+            let scores = Scores.new()
+            index.score(text, seen.as_slice(), seen.lcps_slice(), trigrams_only, mut scores)
+            for l in ALL_LANGUAGES {
+                let total: f64 = 0.0
+                let first: f64 = 0.0
+                let known: u32 = 0
+                if source.open(l, .Ngrams) is .Some(f) {
+                    for n in 1..=MAX_NGRAM_LENGTH {
+                        if trigrams_only && n != 3 { continue }
+                        for span in create_ngrams(text, words, n, key) {
+                            let .Some(score) = longest_prefix(f, span.slice(text)) else { continue }
+                            total += score
+                            if n == 1 { first += score; known += 1 }
+                        }
+                    }
+                }
+                assert scores.result(l, trigrams_only) == (total, if trigrams_only { total } else { first }, known)
+            }
+        }
+    }
+}
+
+test "shared sets match separate lookups and the short ngram rules" {
+    let source = small_source()
+    let pack = pack_of(source)
+    let models = Models.from_bytes(pack.view_of())?
+    let key = std.crypto.SipKey.from_bytes([0u8; 16])
+    for kind in [ModelKind.UniqueNgrams, ModelKind.MostCommonNgrams] { for text in TEXTS { for bigrams in [false, true] {
+        let index = models.index(kind)?
+        let words = find_words(text)
+        let seen = SpanSet.new(key)
+        seen.collect_windows(text, words)
+        // One language at a time, since `matches` stops as soon as two qualify.
+        for l in ALL_LANGUAGES { for unigrams in [LanguageSet.empty(), LanguageSet.of([l])] {
+            let expected = false
+            if source.open(l, kind) is .Some(f) {
+                for n in 1..=MAX_NGRAM_LENGTH {
+                    if n == 1 && unigrams.is_empty() || n == 2 && !bigrams { continue }
+                    for span in create_ngrams(text, words, n, key) { if f.contains(span.slice(text)) { expected = true } }
+                }
+            }
+            let hits = index.matches(text, seen.as_slice(), seen.lcps_slice(), LanguageSet.of([l]), unigrams, bigrams)
+            assert hits.has(l) == expected
+        } }
+    } } }
+}
+
+test "unique and common ngrams decide before the scores do" {
+    let pack = pack_of(small_source())
+    let models = Models.from_bytes(pack.view_of())?
+    let low = DetectorBuilder.from_languages([Language.English, Language.German, Language.Zulu])?.with_low_accuracy_mode().build(models)
+    assert low.detect_language_of(models, "yz") == .Some(.Zulu)
+    assert low.detect_language_of(models, "xy") == .None
+    assert low.detect_language_of(models, "ax yz") == .None
+    let german = DetectorBuilder.from_languages([Language.German])?.build(models)
+    assert german.detect_language_of(models, "ab") == .None
+    assert german.detect_language_of(models, "abc") == .Some(.German)
+}
+
+test "reading a directory keeps every file and refuses wrong or damaged ones" {
     provide { std.sys.MemFs } {
-        let pack = pack_without_models()
-        let raw = Models.from_bytes(pack)?
-        raw.write_index("empty.bin")?
-        let bytes = std.sys.Fs.read("empty.bin")?
-        let indexed = Models.from_bytes(bytes)?
-        let d = DetectorBuilder.from_all_languages().build(indexed)
-        assert d.detect_language_of(indexed, "unknown") == .None
-        bytes[bytes.len() - 1] = 255
-        assert (try Models.from_bytes(bytes)).is_err()
+        assert (try { ModelSource.read("models")?; false } catch { SourceError.NoModels => true, SourceError.Damaged => false, std.sys.IoError { .. } => false })
+        let original = small_source()
+        std.sys.Fs.make_dir_all("models/en/models")?
+        let .Some(f) = original.open(.English, .Ngrams) else { assert false; return }
+        std.sys.Fs.write("models/en/models/ngrams.fst", f.as_bytes().to_vec())?
+        let read = ModelSource.read("models")?
+        assert read.open(.English, .Ngrams).map({ move m => m.len() }) == .Some(f.len())
+        assert read.open(.English, .UniqueNgrams).is_none()
+        assert read.open(.German, .Ngrams).is_none()
+        std.sys.Fs.write("models/en/models/ngrams.fst", f.as_bytes()[0..20].to_vec())?
+        assert (try { ModelSource.read("models")?; false } catch { SourceError.Damaged => true, SourceError.NoModels => false, std.sys.IoError { .. } => false })
     }
 }
 

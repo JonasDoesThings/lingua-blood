@@ -18,7 +18,7 @@ A port of [lingua-rs](https://github.com/pemistahl/lingua-rs) 1.9.0 (commit 3fd2
 ## Results
 
 <!-- dev/bench/report.py -->
-We compared Blood with lingua-rs 1.9.0 on 600 subject lines, tickets and emails in 12 Latin-script languages. Both engines preloaded all 76 languages in high accuracy mode. Blood used the shared index. Times are in milliseconds per confidence call. Speedup is the ratio of the unrounded medians.
+We compared Blood with lingua-rs 1.9.0 on 600 subject lines, tickets and emails in 12 Latin-script languages. Both engines preloaded all 76 languages in high accuracy mode. Times are in milliseconds per confidence call. Speedup is the ratio of the unrounded medians.
 
 | Runtime | Blood median | Rust median | Speedup | Blood p99 | Rust p99 |
 |---|--:|--:|--:|--:|--:|
@@ -36,7 +36,7 @@ We compared Blood with lingua-rs 1.9.0 on 600 subject lines, tickets and emails 
 
 Measured on Apple M1 Pro with macOS 15.8.3. [Full results](BENCHMARK.md) include parallel and low accuracy tests, loading times and memory use.
 
-The [separate comparison of the two Blood packs](BENCHMARK.md#shared-ngram-index) shows how the index affects latency and memory. For small language sets such as English and German, the original pack can be faster.
+The [before-and-after comparison](BENCHMARK.md#shared-ngram-index) shows how the shared ngram index affects latency and memory.
 <!-- end -->
 
 ## Build
@@ -44,23 +44,18 @@ The [separate comparison of the two Blood packs](BENCHMARK.md#shared-ngram-index
 ```sh
 git clone --depth 1 https://github.com/pemistahl/lingua-rs out/lingua-rs
 blood build lingua.cli.main --release -o out/lingua-cli
-out/lingua-cli pack out/lingua-rs/language-models out/models.bin     # 290 MB, the original files behind an index
-out/lingua-cli index out/models.bin out/indexed.bin                  # 266 MB, shared across languages
-out/lingua-cli detect out/indexed.bin "languages are awesome"
+out/lingua-cli pack out/lingua-rs/language-models out/models.bin     # 266 MB, one index shared by all languages
+out/lingua-cli detect out/models.bin "languages are awesome"
 
 # Needs wasm-ld. On macOS: brew install llvm lld, and export BLOOD_CC="$(brew --prefix llvm)/bin/clang"
 blood build lingua.wasm --target wasm32-unknown-unknown --emit cdylib --release -o out/lingua.wasm
 ```
 
-### Choosing a pack
-
-For detection across many languages, deploy just `indexed.bin` (266 MB). The detector recognizes either format. The index stores exact scores for all languages together, so preloading reads the entire scoring model even if the detector enables only a few languages.
-
-Keep the original `models.bin` for direct access to per-language files, `unique` and `rebuild`. It can also be faster for a small language set such as English and German. Run `index` again after changing the source models.
+Packs made before the shared index are refused. Run `pack` again to replace them.
 
 ## Use from Node.js
 
-Put `lingua.mjs` and `lingua-core.mjs` from `wasm/`, `lingua.wasm` and your chosen pack named `models.bin` in one folder. Alternatively, set `LINGUA_MODELS` to the pack path, for example `out/indexed.bin`.
+Put `lingua.mjs` and `lingua-core.mjs` from `wasm/`, `lingua.wasm` and `models.bin` in one folder (or point `LINGUA_MODELS` at the pack).
 
 ```js
 import { LanguageDetectorBuilder } from "./lingua.mjs";
@@ -80,7 +75,7 @@ await init();       // or init({ wasm: url, models: url })
 const detector = LanguageDetectorBuilder.fromAllLanguages().build();
 ```
 
-For the 266 MB shared index, serve it as `models.bin` or pass `{ models: "indexed.bin" }` to `init`. Detection blocks the thread it runs on, so a web worker is the better place for it.
+This downloads 266 MB of models. Detection blocks the thread it runs on, so a web worker is the better place for it.
 
 ## Use from Blood
 
@@ -89,7 +84,7 @@ blood pkg add github:JonasDoesThings/lingua-blood@v1.9.0 --path lingua --caps Fs
 ```
 
 ```blood
-let file = lingua.ModelFile.open("indexed.bin")?
+let file = lingua.ModelFile.open("models.bin")?
 defer lingua.ModelFile.close(move file)
 let models = file.models()?
 let detector = lingua.DetectorBuilder.from_all_languages().build(models)
@@ -98,7 +93,7 @@ let language = detector.detect_language_of(models, "languages are awesome")
 
 ## Where it differs from lingua-rs
 
-- Blood can't embed files, so models come from a pack, and every call takes the `Models` to read from.
+- Blood can't embed files, so models come from `models.bin`, and every call takes the `Models` to read from.
 - Blood returns tied languages in declaration order. Rust also sorts by declaration order when it ranks results, but some early returns such as empty input preserve hash iteration order. When all probabilities underflow and several languages tie for the best score, Rust may pick a different winner across runs.
 - The last digits of confidence values vary between runs in lingua-rs, because it adds floats in hash order. Here they don't.
 - The ngram hash table's key is random in Node.js, browsers and the CLI. Blood programs should pass one with `with_hash_key`.

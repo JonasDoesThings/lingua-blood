@@ -7,7 +7,7 @@ data=$PWD/out/lingua-rs/language-models
 writer=out/target/release/writer
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
-out/lingua-cli rebuild out/models.bin
+out/lingua-cli rebuild "$data"
 while read -r code name class; do
   text=$data/$code/testdata/sentences.txt
   lines=$(awk 'END { print NR }' "$text")  # lingua-rs never returns when asked for more lines than there are
@@ -33,6 +33,6 @@ out/lingua-cli mostcommon "$data" "$tmp/blood/common" 25 German,Russian,Japanese
 diff -r "$tmp"/{rust,blood}/common
 echo "most common ngrams: identical"
 $writer unique "$data" "$tmp/rust/unique"
-out/lingua-cli unique out/models.bin "$tmp/blood/unique"
+out/lingua-cli unique "$data" "$tmp/blood/unique"
 diff -r "$tmp"/{rust,blood}/unique
 echo "unique ngrams: identical"

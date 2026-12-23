@@ -2,7 +2,6 @@
 import json, pathlib, re, statistics as st
 W = pathlib.Path(__file__).resolve().parents[2]
 data = json.load(open(W / "out/results.json")); machine, runs = data["machine"], data["runs"]
-pack = data.get("pack", "original per-language pack")
 KINDS = {"subject": "Subject lines", "ticket": "Tickets", "email": "Emails"}
 
 for r in runs:  # Compare top confidence sums, plus top language names when available.
@@ -34,7 +33,7 @@ ALL = [("All three kinds", None, "high")] + [(l, t, "high") for t, l in KINDS.it
 NATIVE = [("Blood port", "blood"), ("lingua-rs", "rust")]
 version = lambda place: next(r["version"] for r in wasm if r["engine"].startswith(place)).lstrip("v")
 o += ["# Benchmarks", "",
-      f"The Blood port uses the {pack}. Both the port and lingua-rs 1.9.0 use all 76 languages with preloaded models. The [600 test texts](dev/bench/texts) cover 12 Latin-script languages and include 200 subject lines, 200 tickets and 200 emails.", "",
+      "The Blood port and lingua-rs 1.9.0 both use all 76 languages with preloaded models. The [600 test texts](dev/bench/texts) cover 12 Latin-script languages and include 200 subject lines, 200 tickets and 200 emails.", "",
       "Times are in milliseconds. Each sample measures one call to `computeLanguageConfidenceValues` (native `compute_language_confidence_values`) in high accuracy mode unless otherwise stated. Lower values are faster.", ""]
 latency("WebAssembly in Node.js", "wasm", [("Blood port", "node blood"), ("lingua-rs", "node rust")], ALL, f"Node.js {version('node')}. lingua-rs is built with `wasm-pack build --target nodejs`.")
 latency("WebAssembly in the browser", "wasm", [("Blood port", "chromium blood"), ("lingua-rs", "chromium rust")], ALL, f"Chromium {version('chromium')}, headless, driven by Playwright. lingua-rs is built with `wasm-pack build --target web`.")
@@ -71,7 +70,7 @@ a, b = numbers("wasm", "node blood", None), numbers("wasm", "node rust", None)
 row = lambda label, x, y: f"| {label} | {x} | {y} |"
 ms = lambda key: [f"{median(e, key):.0f} ms" for e in ("node blood", "node rust")]
 mb = lambda key: [f"{median(e, key):.0f} MB" for e in ("node blood", "node rust")]
-section = [f"We compared Blood with lingua-rs 1.9.0 on 600 subject lines, tickets and emails in 12 Latin-script languages. Both engines preloaded all 76 languages in high accuracy mode. Blood used the {pack}. Times are in milliseconds per confidence call. Speedup is the ratio of the unrounded medians.", "",
+section = ["We compared Blood with lingua-rs 1.9.0 on 600 subject lines, tickets and emails in 12 Latin-script languages. Both engines preloaded all 76 languages in high accuracy mode. Times are in milliseconds per confidence call. Speedup is the ratio of the unrounded medians.", "",
            "| Runtime | Blood median | Rust median | Speedup | Blood p99 | Rust p99 |", "|---|--:|--:|--:|--:|--:|"]
 for label, group, prefix in [(f"Node.js {version('node')} · WebAssembly", "wasm", "node "), (f"Chromium {version('chromium')} · WebAssembly", "wasm", "chromium "), ("Native · one thread", "native", "")]:
     blood, rust = [numbers(group, prefix + name, None) for name in ("blood", "rust")]
@@ -83,7 +82,7 @@ section += ["", "| Node.js | Blood port | lingua-rs (`wasm-pack`) |", "|---|--:|
             row("Process RSS after the run", *mb("rss_mb")), row("Peak process RSS", *mb("peak_rss_mb"))]
 section += ["", f"Measured on {machine['cpu']} with {machine['system']}{', ' + pages if pages else ''}. [Full results](BENCHMARK.md) include parallel and low accuracy tests, loading times and memory use."]
 if "## Shared ngram index" in paired:
-    section.append("\nThe [separate comparison of the two Blood packs](BENCHMARK.md#shared-ngram-index) shows how the index affects latency and memory. For small language sets such as English and German, the original pack can be faster.")
+    section.append("\nThe [before-and-after comparison](BENCHMARK.md#shared-ngram-index) shows how the shared ngram index affects latency and memory.")
 readme = (W / "README.md").read_text()
 readme, n = re.subn(r"(<!-- dev/bench/report.py -->\n).*?(<!-- end -->)", lambda m: m[1] + "\n".join(section) + "\n" + m[2], readme, flags=re.S)
 assert n == 1

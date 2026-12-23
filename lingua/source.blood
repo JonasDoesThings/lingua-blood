@@ -1,0 +1,139 @@
+/// The model files of lingua-rs, and their conversion to the pack that detection reads.
+namespace lingua
+
+@derive(Copy, Eq, Show)
+pub enum SourceError { NoModels, Damaged }
+
+/// The `.fst` files of a `language-models` directory, byte for byte. Only the converter and the
+/// writers need them.
+pub struct ModelSource {
+    priv bytes: std.bytes.Bytes
+    /// The place of each file in `bytes`, per language and kind. Empty when lingua-rs has no such file.
+    priv files: Vec<Span>
+}
+
+fn ModelSource.new() -> ModelSource { ModelSource { bytes: std.bytes.Bytes.new(), files: Vec.filled(LANGUAGE_COUNT * 3, Span { from: 0, to: 0 }) } }
+
+/// Reads `<dir>/<iso code>/models/*.fst`.
+pub fn ModelSource.read(dir: str) -> ModelSource needs { std.sys.Fs } fails { std.sys.IoError, SourceError } {
+    let s = ModelSource.new()
+    for l in ALL_LANGUAGES { for k in ALL_MODEL_KINDS {
+        let code = l.iso_code_639_1().name()
+        let path = "$dir/$code/models/${k.file_name()}"
+        if !std.sys.Fs.exists(path)? { continue }
+        let from = s.bytes.len()
+        std.sys.Fs.read_into(path, mut s.bytes)?
+        s.files[l.index() * 3 + k.tag().to_u64()] = Span { from, to: s.bytes.len() }
+        if s.open(l, k).is_none() { fail .Damaged }
+    } }
+    if s.bytes.is_empty() { fail .NoModels }
+    s
+}
+
+/// One model, or `.None` when lingua-rs has no such file.
+pub fn ModelSource.open(s: ModelSource, l: Language, kind: ModelKind) -> Option<fst.Fst> {
+    let bytes = s.files[l.index() * 3 + kind.tag().to_u64()].slice(s.bytes)
+    if bytes.is_empty() { return .None }
+    try { .Some(fst.Fst.open(bytes)?) } catch { fst.FormatError.TooShort { .. } | fst.FormatError.Version { .. } | fst.FormatError.Size { .. } => .None }
+}
+
+/// Writes the pack for `ModelFile.open`. It keeps the exact bits of every score.
+pub fn ModelSource.write_pack(s: ModelSource, path: str) needs { std.sys.Fs } fails { std.sys.IoError, SourceError } {
+    let file = std.sys.AtomicFile.create(path, 384u32)?
+    try { s.write_sections(file)? } catch {
+        e => { std.sys.AtomicFile.abort(move file); fail e }
+    }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+priv fn ModelSource.write_sections(s: ModelSource, file: std.sys.AtomicFile) needs { std.sys.Fs } fails { std.sys.IoError, SourceError } {
+    let header = std.bytes.Bytes.new()
+    header.push_u64_le(PACK_MAGIC)
+    header.push_u32_le(LANGUAGE_COUNT.to_u32())
+    header.push_u32_le(3)
+    file.write_all(header)?
+    let footer = std.bytes.Bytes.new()
+    let at = header.len()
+    for kind in ALL_MODEL_KINDS {
+        let (rows, keys) = s.merge_kind(kind, file)?
+        footer.push_u64_le(at)
+        footer.push_u64_le(at + rows)
+        at += rows + keys
+    }
+    file.write_all(footer)?
+}
+
+/// Merge the sorted cursors with a min-heap of language indices. Only the
+/// smallest cursor changes at each step, so it only needs to sift down.
+priv fn sift(mut heap: Vec<u64>, cursors: Vec<fst.Cursor>, start: u64) {
+    let i = start
+    while 2 * i + 1 < heap.len() {
+        let child = 2 * i + 1
+        if child + 1 < heap.len() && std.bytes.cmp(cursors[heap[child + 1]].key(), cursors[heap[child]].key()) == .Less { child += 1 }
+        if std.bytes.cmp(cursors[heap[child]].key(), cursors[heap[i]].key()) != .Less { break }
+        heap.swap(i, child)
+        i = child
+    }
+}
+
+priv fn ModelSource.merge_kind(s: ModelSource, kind: ModelKind, file: std.sys.AtomicFile) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, SourceError } {
+    let cursors: Vec<fst.Cursor> = []
+    let owners: Vec<Language> = []
+    let heap: Vec<u64> = []
+    for l in ALL_LANGUAGES {
+        let .Some(f) = s.open(l, kind) else { continue }
+        let c = f.cursor()
+        if !c.next(f) { continue }
+        heap.push(cursors.len())
+        owners.push(l)
+        cursors.push(move c)
+    }
+    let n = heap.len() / 2
+    while n > 0 { n -= 1; sift(mut heap, cursors, n) }
+    let builder = fst.Builder.new()
+    let rows = std.bytes.Bytes.new()
+    let written: u64 = 0
+    let masks: Map<(u64, u64), u64> = Map.new()
+    let key = std.bytes.Bytes.new()
+    while !heap.is_empty() {
+        key.clear()
+        key.push_bytes(cursors[heap[0]].key())
+        let offset = written + rows.len()
+        let members = LanguageSet.empty()
+        if kind == .Ngrams { rows.push_byte(0) }
+        while !heap.is_empty() && std.bytes.eq(cursors[heap[0]].key(), key) {
+            let i = heap[0]
+            let l = owners[i]
+            members.insert(l)
+            if kind == .Ngrams {
+                rows.push_byte(l.index().to_u8())
+                rows.push_u64_le(cursors[i].value())
+            }
+            let f = s.open(l, kind) ?? fail .Damaged
+            if !cursors[i].next(f) {
+                heap.swap(0, heap.len() - 1)
+                let _ = heap.try_pop()
+            }
+            sift(mut heap, cursors, 0)
+        }
+        if kind == .Ngrams {
+            rows.set(offset - written, members.len().to_u8())
+        } else if masks.lookup((members.lo, members.hi)) is .Some(previous) {
+            offset = previous
+        } else {
+            masks.insert((members.lo, members.hi), offset)
+            rows.push_u64_le(members.lo)
+            rows.push_u64_le(members.hi)
+        }
+        builder.insert(key, offset) ?? fail .Damaged
+        if rows.len() >= 65536 {
+            file.write_all(rows)?
+            written += rows.len()
+            rows.clear()
+        }
+    }
+    file.write_all(rows)?
+    let keys = builder.finish()
+    file.write_all(keys)?
+    (written + rows.len(), keys.len())
+}

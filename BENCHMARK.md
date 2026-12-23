@@ -1,6 +1,6 @@
 # Benchmarks
 
-The Blood port uses the shared index. Both the port and lingua-rs 1.9.0 use all 76 languages with preloaded models. The [600 test texts](dev/bench/texts) cover 12 Latin-script languages and include 200 subject lines, 200 tickets and 200 emails.
+The Blood port and lingua-rs 1.9.0 both use all 76 languages with preloaded models. The [600 test texts](dev/bench/texts) cover 12 Latin-script languages and include 200 subject lines, 200 tickets and 200 emails.
 
 Times are in milliseconds. Each sample measures one call to `computeLanguageConfidenceValues` (native `compute_language_confidence_values`) in high accuracy mode unless otherwise stated. Lower values are faster.
 
@@ -92,9 +92,9 @@ To reproduce the full comparison, run `dev/bench/setup.sh`, `python3 dev/bench/r
 
 ## Shared ngram index
 
-The original detector looked up each text prefix in every candidate language's finite state transducer (FST). The indexed pack uses one FST for all languages. A lookup returns the languages that know the prefix and their original 64-bit scores. Each language inherits its own longest known prefix when a longer match is missing. SIMD adds scores for two languages at a time, keeping the order of additions within each language unchanged.
+The original detector looked up each text prefix in every candidate language's finite state transducer (FST). The current pack uses one FST for all languages. A lookup returns the languages that know the prefix and their original 64-bit scores. Each language inherits its own longest known prefix when a longer match is missing. SIMD adds scores for two languages at a time, keeping the order of additions within each language unchanged.
 
-We compared release builds of `817e109` with the original pack and the updated detector with the shared index. Each row measures confidence values for all 76 languages on the same [600 texts](dev/bench/texts/all.json). Times are **microseconds per text**. Memory is the median peak process RSS in decimal MB, except Chromium, which reports the largest renderer's RSS after the run.
+We compared release builds of `817e109` with its per-language pack and the first detector with the shared index. Each row measures confidence values for all 76 languages on the same [600 texts](dev/bench/texts/all.json). Times are **microseconds per text**. Memory is the median peak process RSS in decimal MB, except Chromium, which reports the largest renderer's RSS after the run.
 
 | Runtime and mode | Median before → after | Speedup | Mean before → after | p99 before → after | RSS before → after |
 |---|---:|---:|---:|---:|---:|
@@ -110,17 +110,13 @@ We ran six paired rounds in fresh processes, alternating which build ran first. 
 
 The native golden output matched the old build byte for byte in both modes on 225,790 upstream texts and 6,671 edge, mixed and fuzz cases. This covers all confidence values, their order, language choices, section boundaries and word counts. The WebAssembly builds also matched on 1,360 texts in both modes.
 
-### Choosing and measuring a pack
+Creating the pack took 5.4 seconds and peaked at 350 MB RSS in one run. It is 265,828,222 bytes, down from 290,279,570. The shared index processes all languages together even when the detector only needs two. In two additional Node.js runs with English and German only, median latency rose from about 28 µs to 41–44 µs.
 
-The one-time `index` conversion took 5.6 seconds and peaked at 348 MB RSS in one run. It writes a 265,828,222-byte detection pack from the 290,279,570-byte original. Only one pack is needed at runtime. The original remains useful for writer commands and small language sets. In two additional Node.js runs with English and German only, median latency went from about 28 µs to 41–44 µs. The shared index processes all languages together even when the detector only needs two.
-
-After [building both packs](README.md#build), compare the layouts with the same executable or substitute a release build of `817e109` for the first command. Use `low` for low accuracy. For Node.js, run `dev/bench/setup.sh` first and select the pack with `LINGUA_MODELS`.
+To repeat the comparison, build `817e109` and the current version in separate checkouts, create a pack with each build's own `pack` command, and run both with `bench`. Use `low` for low accuracy.
 
 ```sh
-out/lingua-cli bench out/models.bin dev/bench/texts/all.json out/original.json high single 2 3
-out/lingua-cli bench out/indexed.bin dev/bench/texts/all.json out/indexed.json high single 2 3
-LINGUA_MODELS=out/models.bin node dev/bench/node.mjs blood dev/bench/texts/all.json out/node-original.json high 2 3
-LINGUA_MODELS=out/indexed.bin node dev/bench/node.mjs blood dev/bench/texts/all.json out/node-indexed.json high 2 3
+out/lingua-cli bench out/models.bin dev/bench/texts/all.json out/native.json high single 2 3
+LINGUA_MODELS=out/models.bin node dev/bench/node.mjs blood dev/bench/texts/all.json out/node.json high 2 3
 ```
 
 ## Ngram optimization

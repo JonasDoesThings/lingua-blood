@@ -1,13 +1,12 @@
 /// lingua.cli pack <language-models dir> <models.bin>
-/// lingua.cli index <models.bin> <indexed.bin>
 /// lingua.cli detect <models.bin> <text>
 /// lingua.cli golden <models.bin> <texts.json> <out.jsonl> <high|low> [languages|all] [distance]
 /// lingua.cli bench <models.bin> <texts.json> <out.json> <high|low> <single|parallel> <warmup passes> <passes>
 /// lingua.cli train <text> <out dir> <class>             writes ngrams.fst
 /// lingua.cli testdata <text> <out dir> <class> <lines>  writes sentences, single words and word pairs
-/// lingua.cli unique <models.bin> <out dir>
+/// lingua.cli unique <language-models dir> <out dir>
 /// lingua.cli mostcommon <language-models dir> <out dir> <amount> <languages|all>
-/// lingua.cli rebuild <models.bin>                       re-encodes every model and compares the bytes
+/// lingua.cli rebuild <language-models dir>              re-encodes every model and compares the bytes
 namespace lingua.cli
 
 @derive(Copy)
@@ -20,11 +19,13 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         try { run(std.os.args())?; 0 } catch {
             RebuildError { .. } => complain("model rebuild failed")
-            Usage { .. } => complain("usage: pack | index | detect | golden | bench (see cli/main.blood)")
+            Usage { .. } => complain("usage: pack | detect | golden | bench (see cli/main.blood)")
             std.sys.IoError { .. } => complain("cannot read or write a file")
-            lingua.ModelError.NotAPack => complain("not a model pack")
+            lingua.ModelError.NotAPack => complain("not a model pack of this version; create one with 'pack'")
             lingua.ModelError.WrongLanguageCount { .. } => complain("the pack was made for other languages")
             lingua.ModelError.Truncated => complain("the model pack is cut off")
+            lingua.SourceError.NoModels => complain("no model files in this directory")
+            lingua.SourceError.Damaged => complain("a model file is damaged")
             lingua.BuilderError.MissingLanguage | lingua.BuilderError.MinimumRelativeDistance => complain("bad detector settings")
             std.Malformed { .. } => complain("bad number or text")
             std.json.Bad { .. } => complain("bad JSON")
@@ -46,13 +47,11 @@ fn complain(message: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln
 
 fn arg(args: [str], i: u64) -> str fails { Usage } { if i < args.len() { args[i].clone() } else { fail Usage { at: i } } }
 
-fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, RebuildError, std.sys.IoError, std.Malformed, std.json.Bad, lingua.ModelError, lingua.BuilderError, lingua.writer.WriterError, std.os.Errno } {
+fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, RebuildError, std.sys.IoError, std.Malformed, std.json.Bad, lingua.ModelError, lingua.SourceError, lingua.BuilderError, lingua.writer.WriterError, std.os.Errno } {
     let command = arg(args, 0)?
-    if command == "pack" {
-        let pack = lingua.pack_models(arg(args, 1)?)?
-        std.sys.Fs.write(arg(args, 2)?, pack.into_vec())?
-        return
-    }
+    if command == "pack" { return lingua.ModelSource.read(arg(args, 1)?)?.write_pack(arg(args, 2)?)? }
+    if command == "unique" { return lingua.writer.write_unique_ngrams(arg(args, 1)?, arg(args, 2)?)? }
+    if command == "rebuild" { return rebuild(lingua.ModelSource.read(arg(args, 1)?)?)? }
     if command == "train" { return lingua.writer.write_language_model(arg(args, 1)?, arg(args, 2)?, arg(args, 3)?)? }
     if command == "testdata" { return lingua.writer.write_test_data(arg(args, 1)?, arg(args, 2)?, arg(args, 3)?, parse(arg(args, 4)?)?)? }
     if command == "mostcommon" {
@@ -65,11 +64,6 @@ fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, Rebui
         if !lingua.ModelFile.try_close(move file) { std.sys.Stdio.eprintln("could not unmap the model pack") }
     }
     let models = file.models()?
-    if (command == "index" || command == "unique" || command == "rebuild") && models.is_indexed() {
-        std.sys.Stdio.eprintln("this command needs the original files from 'pack'")
-        fail Usage { at: 1 }
-    }
-    if command == "index" { return models.write_index(arg(args, 2)?)? }
     if command == "detect" {
         let detector = lingua.DetectorBuilder.from_all_languages().with_hash_key(std.crypto.SipKey.random()?).build(models)
         for v in detector.compute_language_confidence_values(models, arg(args, 2)?) {
@@ -77,8 +71,6 @@ fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, Rebui
         }
         return
     }
-    if command == "unique" { return lingua.writer.write_unique_ngrams(models, arg(args, 2)?)? }
-    if command == "rebuild" { return rebuild(models)? }
     let texts = std.json.decode<Vec<str>>(std.sys.Fs.read_text(arg(args, 2)?)?)?
     let out_path = arg(args, 3)?
     let is_low = arg(args, 4)? == "low"
@@ -104,14 +96,11 @@ fn run(args: [str]) needs { std.sys.Host, std.tasks.Tasks } fails { Usage, Rebui
 fn parse(s: str) -> u64 fails { Usage } { std.num.parse_u64(s) ?? fail Usage { at: 0 } }
 
 /// Streams every model through the FST writer. The result must equal the file the fst crate wrote.
-fn rebuild(models: lingua.Models) needs { std.sys.Stdio } fails { RebuildError, std.sys.IoError } {
+fn rebuild(source: lingua.ModelSource) needs { std.sys.Stdio } fails { RebuildError, std.sys.IoError } {
     let same: u64 = 0
     let different: u64 = 0
     for l in lingua.ALL_LANGUAGES { for k in lingua.ALL_MODEL_KINDS {
-        let .Some(f) = models.open(l, k) else {
-            if models.file(l, k).is_some() { fail RebuildError {} }
-            continue
-        }
+        let .Some(f) = source.open(l, k) else { continue }
         let b = lingua.fst.Builder.new()
         let s = f.cursor()
         while s.next(f) { if k == .Ngrams { b.insert(s.key(), s.value()) ?? () } else { b.add(s.key()) ?? () } }
@@ -122,7 +111,7 @@ fn rebuild(models: lingua.Models) needs { std.sys.Stdio } fails { RebuildError, 
         }
     } }
     std.sys.Stdio.write_out("$same models rebuilt byte for byte, $different differ\n")?
-    if different != 0 || same == 0 { fail RebuildError {} }
+    if different != 0 { fail RebuildError {} }
 }
 
 fn parse_languages(names: str) -> Vec<lingua.Language> fails { Usage } {

@@ -17,10 +17,9 @@ fi
 
 blood build lingua.cli.main --release -o out/lingua-cli
 blood build lingua.wasm --target wasm32-unknown-unknown --emit cdylib --release -o out/blood-wasm/lingua.wasm
-[ -f out/models.bin ] || out/lingua-cli pack out/lingua-rs/language-models out/models.bin
-out/lingua-cli index out/models.bin out/indexed.bin
+out/lingua-cli pack out/lingua-rs/language-models out/models.bin
 cp wasm/{lingua,lingua-core,lingua.web}.mjs wasm/{lingua,lingua.web}.d.mts out/blood-wasm/
-ln -sf ../indexed.bin out/blood-wasm/models.bin
+ln -sf ../models.bin out/blood-wasm/models.bin
 
 cargo build --release --manifest-path dev/reference/Cargo.toml
 command -v wasm-pack > /dev/null || cargo install wasm-pack --version 0.15.2 --locked --root out/tools

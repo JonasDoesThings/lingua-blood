@@ -78,24 +78,15 @@ pub fn DetectorBuilder.with_low_accuracy_mode(b: DetectorBuilder) -> DetectorBui
 pub fn DetectorBuilder.with_hash_key(b: DetectorBuilder, hash_key: std.crypto.SipKey) -> DetectorBuilder { DetectorBuilder { hash_key, ..b } }
 
 pub fn DetectorBuilder.build(b: DetectorBuilder, models: Models) -> Detector {
-    if b.is_every_language_model_preloaded { let _ = touch_models(models, b.languages).black_box() }
-    Detector.new(models, b.languages, b.minimum_relative_distance, b.is_low_accuracy_mode_enabled, b.hash_key)
+    if b.is_every_language_model_preloaded { let _ = touch_models(models).black_box() }
+    Detector.new(b.languages, b.minimum_relative_distance, b.is_low_accuracy_mode_enabled, b.hash_key)
 }
 
 @overflow(wrap)
-priv fn touch_models(models: Models, languages: LanguageSet) -> u64 {
+priv fn touch_models(models: Models) -> u64 {
     let sum: u64 = 0
-    if models.is_indexed() {
-        let index = models.index(.Ngrams) ?? return 0
-        for bytes in [index.rows, index.keys.as_bytes()] {
-            let at: u64 = 0
-            while at < bytes.len() { sum += bytes[at].to_u64(); at += 4096 }
-        }
-        return sum
-    }
-    for l in ALL_LANGUAGES {
-        if !languages.has(l) { continue }
-        let .Some(bytes) = models.file(l, .Ngrams) else { continue }
+    let index = models.index(.Ngrams) ?? return 0
+    for bytes in [index.rows, index.keys.as_bytes()] {
         let at: u64 = 0
         while at < bytes.len() { sum += bytes[at].to_u64(); at += 4096 }
     }

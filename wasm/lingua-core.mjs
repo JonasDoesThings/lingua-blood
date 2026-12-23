@@ -53,7 +53,7 @@ export function attach(instance) {
   /** `fillRandom` fills a `Uint8Array` with random bytes. */
   function connect(models, fillRandom) {
     const error = wasm.lingua_check_models(models.at, models.size);
-    if (error) throw new Error(`not a usable model pack (error ${error})`);
+    if (error) throw new Error(`not a usable model pack for this version (error ${error}); create one with "lingua-cli pack"`);
 
     /** `[{ name, iso1, iso3, groups }]`, indexed by language number. */
     const languages = (() => {
