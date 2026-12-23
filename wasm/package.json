@@ -1,0 +1,23 @@
+{
+  "name": "@jonasdoesthings/lingua-blood",
+  "version": "1.0.0-rc.1",
+  "description": "Natural language detection for 76 languages, suitable for short text and mixed-language text. A fast WebAssembly port of lingua-rs with the same JavaScript API and all models included.",
+  "keywords": ["language-detection", "language-recognition", "language-processing", "nlp", "lingua", "wasm"],
+  "license": "Apache-2.0",
+  "author": "JonasDoesThings",
+  "homepage": "https://github.com/JonasDoesThings/lingua-blood#readme",
+  "repository": { "type": "git", "url": "git+https://github.com/JonasDoesThings/lingua-blood.git", "directory": "wasm" },
+  "main": "./lingua.mjs",
+  "types": "./lingua.d.mts",
+  "exports": {
+    ".": { "types": "./lingua.d.mts", "default": "./lingua.mjs" },
+    "./web": { "types": "./lingua.web.d.mts", "default": "./lingua.web.mjs" },
+    "./lingua.wasm": "./lingua.wasm",
+    "./models.bin": "./models.bin",
+    "./package.json": "./package.json"
+  },
+  "files": ["lingua.mjs", "lingua.d.mts", "lingua.web.mjs", "lingua.web.d.mts", "lingua-core.mjs", "lingua.wasm", "models.bin"],
+  "engines": { "node": "^20.19.0 || >=22.12.0" },
+  "scripts": { "prepack": "node -e \"for (const f of ['lingua.wasm', 'models.bin']) if (!fs.lstatSync(f).isFile()) throw new Error(f + ' is missing: run dev/npm.sh and publish out/blood-wasm')\"" },
+  "publishConfig": { "access": "public" }
+}

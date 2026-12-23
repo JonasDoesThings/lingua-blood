@@ -6,20 +6,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export PATH="$PWD/out/tools/bin:$PATH" CARGO_TARGET_DIR="$PWD/out/target"
-mkdir -p out/blood-wasm
 
-commit=3fd2c23ef4704cf18bfe58ed55f62c3a77592826  # 1.9.0
-if [ ! -d out/lingua-rs/.git ] || [ "$(git -C out/lingua-rs rev-parse HEAD)" != $commit ]; then
-  git init -q out/lingua-rs
-  git -C out/lingua-rs fetch -q --depth 1 https://github.com/pemistahl/lingua-rs $commit
-  git -C out/lingua-rs checkout -q FETCH_HEAD
-fi
-
-blood build lingua.cli.main --release -o out/lingua-cli
-blood build lingua.wasm --target wasm32-unknown-unknown --emit cdylib --release -o out/blood-wasm/lingua.wasm
-out/lingua-cli pack out/lingua-rs/language-models out/models.bin
-cp wasm/{lingua,lingua-core,lingua.web}.mjs wasm/{lingua,lingua.web}.d.mts out/blood-wasm/
-ln -sf ../models.bin out/blood-wasm/models.bin
+dev/npm.sh
 
 cargo build --release --manifest-path dev/reference/Cargo.toml
 command -v wasm-pack > /dev/null || cargo install wasm-pack --version 0.15.2 --locked --root out/tools

@@ -4,17 +4,6 @@ Language detection for 76 languages, for Blood, Node.js and browsers.
 
 A port of [lingua-rs](https://github.com/pemistahl/lingua-rs) 1.9.0 (commit 3fd2c23) to [Blood](https://github.com/anomalyco/blood) 0.0.19. On all 225,790 texts from the upstream test data, both accuracy modes returned the same languages, text ranges and word counts as Rust. Confidence values agreed within 1e-12.
 
-| Folder | What it is |
-|---|---|
-| `lingua/` | The engine: tokenizer, rules, ngram models, FST reader and writer |
-| `writer/` | Creates model and test data files (`LanguageModelFilesWriter` and its siblings) |
-| `cli/` | `lingua.cli`: pack models, detect, parity and timing jobs |
-| `wasm/` | The WebAssembly build, with the API of lingua-rs' wasm-pack build: `lingua.mjs` for Node.js, `lingua.web.mjs` for browsers |
-| `dev/bench/` | Benchmarks against lingua-rs |
-| `dev/parity/` | Compares every answer with lingua-rs |
-| `dev/gen/` | Generates the engine's lookup tables and rule tests from the lingua-rs source |
-| `dev/reference/` | Rust programs that run lingua-rs for the three above |
-
 ## Results
 
 <!-- dev/bench/report.py -->
@@ -39,6 +28,63 @@ Measured on Apple M1 Pro with macOS 15.8.3. [Full results](BENCHMARK.md) include
 The [before-and-after comparison](BENCHMARK.md#shared-ngram-index) shows how the shared ngram index affects latency and memory.
 <!-- end -->
 
+## Use from Node.js
+
+```sh
+npm install @jonasdoesthings/lingua-blood
+```
+
+The package includes all models, 266 MB on disk. Set `LINGUA_MODELS` to load them from another path.
+
+```js
+import { LanguageDetectorBuilder } from "@jonasdoesthings/lingua-blood";  // require() works too
+const detector = LanguageDetectorBuilder.fromAllLanguages().build();
+const [best] = detector.computeLanguageConfidenceValues("languages are awesome");
+```
+
+Importing reads the models synchronously. Each worker thread that imports the module holds its own copy.
+
+## Use in a browser
+
+Call the default export first, as with `wasm-pack --target web`. Serve `lingua.wasm` as `application/wasm`.
+
+```js
+import init, { LanguageDetectorBuilder } from "@jonasdoesthings/lingua-blood/web";
+await init();       // or init({ wasm: url, models: url })
+const detector = LanguageDetectorBuilder.fromAllLanguages().build();
+```
+
+This downloads 266 MB of models. Detection blocks the thread it runs on, so a web worker is the better place for it.
+
+## Use from Blood
+
+```sh
+blood pkg add github:JonasDoesThings/lingua-blood@v1.0.0-rc.1 --path lingua --caps Fs,Scheduler,Random
+```
+
+Create `models.bin` first, as shown under [Build](#build).
+
+```blood
+let file = lingua.ModelFile.open("models.bin")?
+defer lingua.ModelFile.close(move file)
+let models = file.models()?
+let detector = lingua.DetectorBuilder.from_all_languages().build(models)
+let language = detector.detect_language_of(models, "languages are awesome")
+```
+
+## Folders
+
+| Folder | What it is |
+|---|---|
+| `lingua/` | The engine: tokenizer, rules, ngram models, FST reader and writer |
+| `writer/` | Creates model and test data files (`LanguageModelFilesWriter` and its siblings) |
+| `cli/` | `lingua.cli`: pack models, detect, parity and timing jobs |
+| `wasm/` | The WebAssembly build and npm package, with the API of lingua-rs' wasm-pack build: `lingua.mjs` for Node.js, `lingua.web.mjs` for browsers |
+| `dev/bench/` | Benchmarks against lingua-rs |
+| `dev/parity/` | Compares every answer with lingua-rs |
+| `dev/gen/` | Generates the engine's lookup tables and rule tests from the lingua-rs source |
+| `dev/reference/` | Rust programs that run lingua-rs for the three above |
+
 ## Build
 
 ```sh
@@ -53,43 +99,7 @@ blood build lingua.wasm --target wasm32-unknown-unknown --emit cdylib --release 
 
 Packs made before the shared index are refused. Run `pack` again to replace them.
 
-## Use from Node.js
-
-Put `lingua.mjs` and `lingua-core.mjs` from `wasm/`, `lingua.wasm` and `models.bin` in one folder (or point `LINGUA_MODELS` at the pack).
-
-```js
-import { LanguageDetectorBuilder } from "./lingua.mjs";
-const detector = LanguageDetectorBuilder.fromAllLanguages().build();
-const [best] = detector.computeLanguageConfidenceValues("languages are awesome");
-```
-
-Importing reads the models synchronously. Each worker thread that imports the module holds its own copy.
-
-## Use in a browser
-
-Serve `lingua.web.mjs`, `lingua-core.mjs`, `lingua.wasm` (as `application/wasm`) and `models.bin`. Call the default export first, as with `wasm-pack --target web`.
-
-```js
-import init, { LanguageDetectorBuilder } from "./lingua.web.mjs";
-await init();       // or init({ wasm: url, models: url })
-const detector = LanguageDetectorBuilder.fromAllLanguages().build();
-```
-
-This downloads 266 MB of models. Detection blocks the thread it runs on, so a web worker is the better place for it.
-
-## Use from Blood
-
-```sh
-blood pkg add github:JonasDoesThings/lingua-blood@v1.9.0 --path lingua --caps Fs,Scheduler,Random
-```
-
-```blood
-let file = lingua.ModelFile.open("models.bin")?
-defer lingua.ModelFile.close(move file)
-let models = file.models()?
-let detector = lingua.DetectorBuilder.from_all_languages().build(models)
-let language = detector.detect_language_of(models, "languages are awesome")
-```
+`dev/npm.sh` does all of the above and assembles the npm package in `out/blood-wasm`. Publish it with `npm publish ./out/blood-wasm`, and add `--tag rc` for a release candidate.
 
 ## Where it differs from lingua-rs
 
