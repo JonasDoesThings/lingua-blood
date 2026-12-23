@@ -29,6 +29,21 @@ pub fn LanguageSet.insert(mut s: LanguageSet, l: Language) {
     if i < 64 { s.lo = s.lo | (1u64 << i) } else { s.hi = s.hi | (1u64 << (i - 64)) }
 }
 
+/// Takes the first language out of a set that isn't empty and returns its number.
+@inline(always)
+@overflow(wrap)
+fn LanguageSet.take_first(mut s: LanguageSet) -> u64 {
+    if s.lo != 0 {
+        let i = s.lo.trailing_zeros()
+        s.lo = s.lo & (s.lo - 1)
+        i
+    } else {
+        let i = s.hi.trailing_zeros()
+        s.hi = s.hi & (s.hi - 1)
+        64 + i
+    }
+}
+
 @inline
 pub fn LanguageSet.len(s: LanguageSet) -> u64 { s.lo.popcount() + s.hi.popcount() }
 

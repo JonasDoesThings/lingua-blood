@@ -27,22 +27,42 @@ priv fn script_end(text: [u8], at: u64, first_len: u64, p: u16) -> u64 {
     end
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn is_ascii_letter(b: u8) -> bool { (b | 0x20) - 0x61 < 26 }
+
+/// End of the run of letters that goes on at `at`.
+@inline
+priv fn letters_end(text: [u8], at: u64) -> u64 {
+    let end = at
+    while end < text.len() {
+        let b = text[end]
+        if b < 0x80 {
+            if !is_ascii_letter(b) { break }
+            end += 1
+        } else {
+            let c = unicode.decode(text, end)
+            if unicode.properties(c.value) & unicode.LETTER == 0 { break }
+            end += c.len
+        }
+    }
+    end
+}
+
 /// The next word at or after `at`.
 pub fn next_word(text: [u8], at: u64) -> Option<Span> {
     let i = at
     while i < text.len() {
+        let b = text[i]
+        if b < 0x80 {
+            if is_ascii_letter(b) { return .Some(Span { from: i, to: letters_end(text, i + 1) }) }
+            i += 1
+            continue
+        }
         let c = unicode.decode(text, i)
         let p = unicode.properties(c.value)
         if p & unicode.SCRIPT != 0 { return .Some(Span { from: i, to: script_end(text, i, c.len, p) }) }
-        if p & unicode.LETTER != 0 {
-            let end = i + c.len
-            while end < text.len() {
-                let d = unicode.decode(text, end)
-                if unicode.properties(d.value) & unicode.LETTER == 0 { break }
-                end += d.len
-            }
-            return .Some(Span { from: i, to: end })
-        }
+        if p & unicode.LETTER != 0 { return .Some(Span { from: i, to: letters_end(text, i + c.len) }) }
         i += c.len
     }
     .None

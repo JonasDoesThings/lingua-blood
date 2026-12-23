@@ -132,22 +132,26 @@ priv fn final_output_of(data: [u8], version: u64, addr: u64) -> u64 {
     unpack(data, end, osize)
 }
 
+/// The node that a key's bytes lead to and the sum of the outputs on the way there.
 @derive(Copy)
-priv struct StepResult { found: bool, addr: u64, out: u64 }
+priv struct Place { addr: u64, out: u64 }
 
-/// Advances one byte from `addr`, adding transition output to `out`.
+/// The address of a `Place` that no key leads to.
+priv const NOWHERE: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// Follows byte `b` from `addr` and adds the transition's output to `out`.
 @inline(always)
 @overflow(wrap)
-priv fn step(data: [u8], version: u64, addr: u64, out: u64, b: u8) -> StepResult {
-    if addr == EMPTY_ADDRESS { return StepResult { found: false, addr: 0, out: 0 } }
+priv fn step(data: [u8], version: u64, addr: u64, out: u64, b: u8) -> Place {
+    if addr == EMPTY_ADDRESS { return Place { addr: NOWHERE, out: 0 } }
     let state = data[addr]
     if state >= 0b1000_0000 {
         let common = state & 0b0011_1111
         let stored: u64 = if common == 0 { 1 } else { 0 }
         let input = if common == 0 { data[addr - 1] } else { COMMON_INPUTS_INV[common.to_u64() - 1] }
-        if input != b { return StepResult { found: false, addr: 0, out: 0 } }
+        if input != b { return Place { addr: NOWHERE, out: 0 } }
         if state >= 0b1100_0000 {
-            return StepResult { found: true, addr: addr - stored - 1, out }
+            return Place { addr: addr - stored - 1, out }
         }
         let sizes_at = addr - stored - 1
         let sizes = data[sizes_at]
@@ -157,12 +161,12 @@ priv fn step(data: [u8], version: u64, addr: u64, out: u64, b: u8) -> StepResult
         let next_out = out + unpack(data, end, osize)
         let delta = unpack(data, end + osize, tsize)
         let next_addr = if delta == EMPTY_ADDRESS { EMPTY_ADDRESS } else { end - delta }
-        return StepResult { found: true, addr: next_addr, out: next_out }
+        return Place { addr: next_addr, out: next_out }
     }
     let few = (state & 0b0011_1111).to_u64()
     let sizes_at = if few == 0 { addr - 2 } else { addr - 1 }
     let n = if few != 0 { few } else { wide_count(data[addr - 1]) }
-    if n == 0 { return StepResult { found: false, addr: 0, out: 0 } }
+    if n == 0 { return Place { addr: NOWHERE, out: 0 } }
     let sizes = data[sizes_at]
     let tsize = (sizes >> 4).to_u64()
     let osize = (sizes & 15).to_u64()
@@ -174,7 +178,7 @@ priv fn step(data: [u8], version: u64, addr: u64, out: u64, b: u8) -> StepResult
     } else {
         i = find_input(data, sizes_at, n, b)
     }
-    if i >= n { return StepResult { found: false, addr: 0, out: 0 } }
+    if i >= n { return Place { addr: NOWHERE, out: 0 } }
     let trans = inputs_end - n
     let outputs = trans - n * tsize
     let final_size = if state >= 0b0100_0000 { osize } else { 0 }
@@ -182,7 +186,7 @@ priv fn step(data: [u8], version: u64, addr: u64, out: u64, b: u8) -> StepResult
     let next_out = out + unpack(data, outputs - (i + 1) * osize, osize)
     let delta = unpack(data, trans - (i + 1) * tsize, tsize)
     let next_addr = if delta == EMPTY_ADDRESS { EMPTY_ADDRESS } else { end - delta }
-    StepResult { found: true, addr: next_addr, out: next_out }
+    Place { addr: next_addr, out: next_out }
 }
 
 /// The value stored for `key`, or `.None`.
@@ -193,7 +197,7 @@ pub fn Fst.get(f: Fst, key: [u8]) -> Option<u64> {
     let out: u64 = 0
     for b in key {
         let s = step(data, f.version, addr, out, b)
-        if !s.found { return .None }
+        if s.addr == NOWHERE { return .None }
         addr = s.addr
         out = s.out
     }
@@ -206,45 +210,110 @@ pub fn Fst.get(f: Fst, key: [u8]) -> Option<u64> {
 /// Whether `key` is in the FST.
 pub fn Fst.contains(f: Fst, key: [u8]) -> bool { f.get(key).is_some() }
 
-priv const NO_STEP: u64 = 0xffff_ffff_ffff_ffffu64
-
-/// State after a byte of a sorted window. A missing transition still contributes
-/// the longest known prefix to this ngram and each longer ngram below it.
-@derive(Copy)
-priv struct Prefix {
-    addr: u64
-    out: u64
-    length: u64
+/// Follows the UTF-8 bytes of the character `c`.
+@inline(always)
+@overflow(wrap)
+priv fn follow(f: Fst, from: Place, c: u32) -> Place {
+    if from.addr == NOWHERE { return from }
+    if c < 0x80 { return step(f.data, f.version, from.addr, from.out, c.to_u8()) }
+    follow_bytes(f, from, c)
 }
 
-/// Visit each distinct scalar-aligned prefix once in sorted UTF-8 windows of
-/// up to five characters. Missing keys still get a visit for score backoff.
-/// The callback receives the scalar count and exact value, and can stop early.
 @overflow(wrap)
-fn Fst.visit_windows(f: Fst, text: [u8], spans: [lingua.Span], lcps: [u8], visit: (u64, Option<u64>) -> bool) {
-    let root = Prefix { addr: f.root, out: 0, length: 0 }
-    let path: [Prefix; 21] = [root; 21]
-    for i in 0..spans.len() {
-        let key = spans[i].slice(text)
-        let depth = lcps[i].to_u64()
-        let p = path[depth]
-        while depth < key.len() {
-            if p.addr != NO_STEP {
-                let next = step(f.data, f.version, p.addr, p.out, key[depth])
-                p.addr = if next.found { next.addr } else { NO_STEP }
-                p.out = next.out
-            }
-            depth += 1
-            if depth == key.len() || (key[depth] & 0xc0) != 0x80 {
-                p.length += 1
-                let value: Option<u64> = if p.addr == EMPTY_ADDRESS { .Some(p.out) }
-                    else if p.addr != NO_STEP && (f.data[p.addr] & 0xc0) == 0x40 { .Some(p.out + final_output_of(f.data, f.version, p.addr)) }
-                    else { .None }
-                if !visit(p.length, value) { return }
-            }
-            path[depth] = p
+priv fn follow_bytes(f: Fst, from: Place, c: u32) -> Place {
+    let last: u32 = if c < 0x800 { 1 } else if c < 0x10000 { 2 } else { 3 }
+    let lead: u32 = if last == 1 { 0xc0 } else if last == 2 { 0xe0 } else { 0xf0 }
+    let p = step(f.data, f.version, from.addr, from.out, (lead | (c >> (6 * last))).to_u8())
+    while last > 0 && p.addr != NOWHERE {
+        last -= 1
+        p = step(f.data, f.version, p.addr, p.out, (0x80 | ((c >> (6 * last)) & 0x3f)).to_u8())
+    }
+    p
+}
+
+/// The value of the key that ends at `p`, or `ABSENT`.
+@inline(always)
+@overflow(wrap)
+priv fn value_at(f: Fst, p: Place) -> u64 {
+    if p.addr == EMPTY_ADDRESS { p.out }
+    else if p.addr != NOWHERE && (f.data[p.addr] & 0xc0) == 0x40 { p.out + final_output_of(f.data, f.version, p.addr) }
+    else { ABSENT }
+}
+
+/// Visits each distinct ngram of sorted windows that has a value, with its length in characters.
+/// Stops when `visit` returns `false`.
+@inline(always)
+@overflow(wrap)
+fn Fst.visit_known<W: lingua.Window>(f: Fst, windows: [W], coding: lingua.Coding, visit: (u64, u64) -> bool) {
+    let path: [Place; 8] = [Place { addr: f.root, out: 0 }; 8]
+    // How many characters of the last window lead to a node.
+    let alive: u64 = 0
+    for i in 0..windows.len() {
+        let w = windows[i]
+        let n: u64 = if i == 0 { 0 } else { windows[i - 1].shared(w, coding) }
+        // This one shares the character that led nowhere.
+        if n > alive { continue }
+        alive = n
+        while n < lingua.MAX_NGRAM_LENGTH {
+            let c = w.scalar(n, coding)
+            if c == 0 { break }
+            let p = follow(f, path[n & 7], c)
+            if p.addr == NOWHERE { break }
+            n += 1
+            path[n & 7] = p
+            alive = n
+            let value = value_at(f, p)
+            if value != ABSENT && !visit(n, value) { return }
         }
     }
+}
+
+/// The distinct ngrams of sorted windows with their values, one group of eight cells per window.
+struct Found {
+    /// How many characters each window shares with the one before it. Those ngrams are not repeated.
+    shared: Vec<u8>
+    /// Cell `8 * window + length - 1`: `ABSENT` for an unknown ngram, `ENDED` after the last one.
+    values: Vec<u64>
+}
+
+pub const ABSENT: u64 = 0xffff_ffff_ffff_ffffu64
+pub const ENDED: u64 = 0xffff_ffff_ffff_fffeu64
+
+/// Looks up all ngrams of up to `longest` characters. It goes one character at a time through all
+/// windows, not one window at a time: the nodes for a character don't depend on each other, so the
+/// CPU can fetch them from memory together. Windows of fewer than `least` characters are left out.
+@overflow(wrap)
+fn Fst.find_ngrams<W: lingua.Window + std.Copy>(f: Fst, windows: [W], coding: lingua.Coding, least: u64, longest: u64) -> Found {
+    let shared: Vec<u8> = Vec.with_capacity(windows.len())
+    let kept: Vec<W> = Vec.with_capacity(windows.len())
+    for i in 0..windows.len() {
+        let w = windows[i]
+        if w.scalar(least - 1, coding) == 0 { continue }
+        let n: u64 = if kept.is_empty() { 0 } else { kept[kept.len() - 1].shared(w, coding) }
+        if n >= longest { continue }
+        shared.push(n.to_u8())
+        kept.push(w)
+    }
+    let count = kept.len()
+    let places: Vec<Place> = Vec.filled(count, Place { addr: f.root, out: 0 })
+    let values: Vec<u64> = Vec.filled(count * 8, ENDED)
+    for n in 0..longest {
+        if n > 0 {
+            // Touch the nodes once, so that they are fetched together.
+            let sum: u64 = 0
+            for i in 0..count { if places[i].addr != NOWHERE { sum += f.data[places[i].addr].to_u64() } }
+            let _ = sum.black_box()
+        }
+        for i in 0..count {
+            if shared[i] > n { places[i] = places[i - 1]; continue }
+            let c = kept[i].scalar(n, coding)
+            if c == 0 { places[i] = Place { addr: NOWHERE, out: 0 }; continue }
+            let p = follow(f, places[i], c)
+            places[i] = p
+            values[i * 8 + n] = value_at(f, p)
+        }
+    }
+    Found { shared, values }
 }
 
 /// A transition count that didn't fit the state byte. 1 stands for 256, since a node with a

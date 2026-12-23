@@ -30,7 +30,7 @@ async function load(wasmUrl, modelsUrl) {
   const { instance } = await WebAssembly.instantiateStreaming(get(wasmUrl), {});
   const lingua = attach(instance);
   const models = await receive(lingua, await pack);
-  ({ LanguageDetectorBuilder, LanguageDetector } = lingua.connect(models, (bytes) => crypto.getRandomValues(bytes)));
+  ({ LanguageDetectorBuilder, LanguageDetector } = lingua.connect(models));
 }
 
 /** Streams the pack straight into linear memory when its size is known, so it's never held twice. */

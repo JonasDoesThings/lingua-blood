@@ -102,7 +102,6 @@ blood build lingua.wasm --target wasm32-unknown-unknown --emit cdylib --release 
 - Blood can't embed files, so models come from `models.bin`, and every call takes the `Models` to read from.
 - Blood returns tied languages in declaration order. Rust also sorts by declaration order when it ranks results, but some early returns such as empty input preserve hash iteration order. When all probabilities underflow and several languages tie for the best score, Rust may pick a different winner across runs.
 - The last digits of confidence values vary between runs in lingua-rs, because it adds floats in hash order. Here they don't.
-- The ngram hash table's key is random in Node.js, browsers and the CLI. Blood programs should pass one with `with_hash_key`.
 - Writers fail with an error where lingua-rs panics. If you request more test lines than the input contains, Blood takes all lines and lingua-rs never returns. Trained probabilities can differ in the last bit (`ln`).
 - Not ported: the Python bindings and the accuracy report tool.
 

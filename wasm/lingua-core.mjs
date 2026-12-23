@@ -50,8 +50,7 @@ export function attach(instance) {
   const input = new Scratch();
   const output = new Scratch();
 
-  /** `fillRandom` fills a `Uint8Array` with random bytes. */
-  function connect(models, fillRandom) {
+  function connect(models) {
     const error = wasm.lingua_check_models(models.at, models.size);
     if (error) throw new Error(`not a usable model pack for this version (error ${error}); create one with "lingua-cli pack"`);
 
@@ -158,10 +157,7 @@ export function attach(instance) {
           if (i < 64) lo |= 1n << BigInt(i);
           else hi |= 1n << BigInt(i - 64);
         }
-        const key = output.reserve(16);
-        refresh();
-        fillRandom(bytes.subarray(key, key + 16));
-        const handle = wasm.lingua_detector_new(models.at, models.size, lo, hi, this.#distance, this.#isLowAccuracy ? 1 : 0, key, 16);
+        const handle = wasm.lingua_detector_new(models.at, models.size, lo, hi, this.#distance, this.#isLowAccuracy ? 1 : 0);
         if (handle === 0n) throw new Error("the detector could not be built");
         return new LanguageDetector(TOKEN, handle);
       }

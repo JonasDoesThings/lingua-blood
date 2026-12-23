@@ -39,16 +39,12 @@ pub fn languages(mut out: [u8]) -> u32 {
 }
 
 /// Builds a detector for the languages whose bits are set in `lo` and `hi`. Returns its handle,
-/// or 0 when the set is empty, the distance is out of range or `key` isn't 16 bytes long. The key
-/// should be random; see `DetectorBuilder.with_hash_key`.
+/// or 0 when the set is empty or the distance is out of range.
 @export("lingua_detector_new")
-pub fn detector_new(models: [u8], lo: u64, hi: u64, distance: f64, is_low_accuracy: u32, key: [u8]) -> u64 {
-    if key.len() != 16 { return 0 }
-    let k: [u8; 16] = [0u8; 16]
-    for i in 0..16 { k[i] = key[i] }
+pub fn detector_new(models: [u8], lo: u64, hi: u64, distance: f64, is_low_accuracy: u32) -> u64 {
     try {
         let masked_hi = hi & 0xfffu64
-        let b = lingua.DetectorBuilder.from_set(lingua.LanguageSet { lo, hi: masked_hi })?.with_minimum_relative_distance(distance)?.with_hash_key(std.crypto.SipKey.from_bytes(k))
+        let b = lingua.DetectorBuilder.from_set(lingua.LanguageSet { lo, hi: masked_hi })?.with_minimum_relative_distance(distance)?
         if is_low_accuracy != 0 { b = b.with_low_accuracy_mode() }
         std.hot.box_new_shared(b.build(lingua.Models.trusted(models)))
     } catch { lingua.BuilderError.MissingLanguage | lingua.BuilderError.MinimumRelativeDistance => 0 }
