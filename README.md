@@ -2,7 +2,7 @@
 
 Language detection for 76 languages, for Blood, Node.js and browsers.
 
-A port of [lingua-rs](https://github.com/pemistahl/lingua-rs) 1.9.0 (commit 3fd2c23) to [Blood](https://github.com/anomalyco/blood) 0.0.19. On all 225,790 texts from the upstream test data, both accuracy modes returned the same languages, text ranges and word counts as Rust. Confidence values agreed within 1e-12.
+A port of [lingua-rs](https://github.com/pemistahl/lingua-rs) 1.9.0 (commit 3fd2c23) to [Blood](https://github.com/anomalyco/blood). On all 225,790 texts from the upstream test data, both accuracy modes returned the same languages, text ranges and word counts as Rust. Confidence values agreed within 1e-12.
 
 ## Results
 
@@ -23,7 +23,7 @@ We compared Blood with lingua-rs 1.9.0 on 600 subject lines, tickets and emails 
 | Process RSS after the run | 332 MB | 673 MB |
 | Peak process RSS | 332 MB | 943 MB |
 
-Measured on Apple M1 Pro with macOS 15.8.3. [Full results](BENCHMARK.md) include parallel and low accuracy tests, loading times and memory use.
+Measured with Blood 0.0.19 on Apple M1 Pro with macOS 15.8.3. [Full results](BENCHMARK.md) include parallel and low accuracy tests, loading times and memory use.
 <!-- end -->
 
 ## Use from Node.js
@@ -84,6 +84,8 @@ let language = detector.detect_language_of(models, "languages are awesome")
 | `dev/reference/` | Rust programs that run lingua-rs for the three above |
 
 ## Build
+
+Use Blood 0.0.22 to build this checkout.
 
 ```sh
 git init out/lingua-rs
