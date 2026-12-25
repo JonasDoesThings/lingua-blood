@@ -298,20 +298,18 @@ fn Fst.find_ngrams<W: lingua.Window + std.Copy>(f: Fst, windows: [W], coding: li
     let places: Vec<Place> = Vec.filled(count, Place { addr: f.root, out: 0 })
     let values: Vec<u64> = Vec.filled(count * 8, ENDED)
     for n in 0..longest {
-        if n > 0 {
-            // Touch the nodes once, so that they are fetched together.
-            let sum: u64 = 0
-            for i in 0..count { if places[i].addr != NOWHERE { sum += f.data[places[i].addr].to_u64() } }
-            let _ = sum.black_box()
-        }
         for i in 0..count {
             if shared[i] > n { places[i] = places[i - 1]; continue }
             let c = kept[i].scalar(n, coding)
             if c == 0 { places[i] = Place { addr: NOWHERE, out: 0 }; continue }
-            let p = follow(f, places[i], c)
-            places[i] = p
-            values[i * 8 + n] = value_at(f, p)
+            places[i] = follow(f, places[i], c)
+            values[i * 8 + n] = ABSENT
         }
+        // Touch the nodes once before anything branches on them, so that they are fetched together.
+        let sum: u64 = 0
+        for p in places { if p.addr != NOWHERE { sum += f.data[p.addr].to_u64() } }
+        let _ = sum.black_box()
+        for i in 0..count { if shared[i] <= n && values[i * 8 + n] == ABSENT { values[i * 8 + n] = value_at(f, places[i]) } }
     }
     Found { shared, values }
 }
