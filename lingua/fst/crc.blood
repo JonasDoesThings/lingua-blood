@@ -6,12 +6,7 @@ pub struct Crc { priv sum: u32 }
 
 pub fn Crc.new() -> Crc { Crc { sum: 0 } }
 
-@overflow(wrap)
-pub fn Crc.update(mut c: Crc, bytes: [u8]) {
-    let crc = ~c.sum
-    for b in bytes { crc = CRC32C[((crc & 255) ^ b.to_u32()).to_u64()] ^ (crc >> 8) }
-    c.sum = ~crc
-}
+pub fn Crc.update(mut c: Crc, bytes: [u8]) { c.sum = std.hash.crc32c_from(c.sum, bytes) }
 
 /// The checksum rotated and offset, the way the Snappy frame format stores it.
 @overflow(wrap)

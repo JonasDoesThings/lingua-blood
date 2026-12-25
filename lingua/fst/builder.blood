@@ -27,7 +27,7 @@ pub struct Builder {
     out: std.bytes.Bytes
     path: Vec<PathNode>
     registry: Vec<Cell>
-    last_key: Vec<u8>
+    last_key: std.bytes.Bytes
     has_last_key: bool
     last_addr: u64
     count: u64
@@ -45,7 +45,7 @@ pub fn Builder.new() -> Builder {
         out
         path: [PathNode { node: OpenNode.new(false), last: .None }]
         registry
-        last_key: []
+        last_key: std.bytes.Bytes.new()
         has_last_key: false
         last_addr: NONE_ADDRESS
         count: 0
@@ -74,7 +74,7 @@ priv fn Builder.check_order(mut b: Builder, key: [u8], is_unique: bool) fails { 
     }
     b.has_last_key = true
     b.last_key.clear()
-    for x in key { b.last_key.push(x) }
+    b.last_key.push_bytes(key)
 }
 
 priv fn Builder.add_output(mut b: Builder, key: [u8], value: u64) {
@@ -128,7 +128,8 @@ priv fn Builder.freeze_from(mut b: Builder, depth: u64) {
     while depth + 1 < b.path.len() {
         let .Some(p) = b.path.try_pop() else { break }
         if addr != NONE_ADDRESS { p.settle(addr) }
-        addr = b.compile(p.node)
+        let PathNode { node, .. } = move p
+        addr = b.compile(move node)
     }
     let top = b.path.len() - 1
     b.path[top].settle(addr)
@@ -149,7 +150,7 @@ priv fn registry_row(n: OpenNode) -> u64 {
 }
 
 /// Address of an equal node, or of this one after writing it.
-priv fn Builder.compile(mut b: Builder, node: OpenNode) -> u64 {
+priv fn Builder.compile(mut b: Builder, move node: OpenNode) -> u64 {
     if node.is_final && node.transitions.is_empty() && node.final_output == 0 { return EMPTY_ADDRESS }
     let at = registry_row(node) * 2
     if b.registry[at].addr != NONE_ADDRESS && b.registry[at].node == node { return b.registry[at].addr }
@@ -160,14 +161,14 @@ priv fn Builder.compile(mut b: Builder, node: OpenNode) -> u64 {
     let start = b.out.len()
     write_node(mut b.out, node, b.last_addr, start)
     b.last_addr = b.out.len() - 1
-    b.registry[at + 1] = Cell { addr: b.last_addr, node: node.clone() }
+    b.registry[at + 1] = Cell { addr: b.last_addr, node: move node }
     b.registry.swap(at, at + 1)
     b.last_addr
 }
 
 pub fn Builder.finish(move b: Builder) -> std.bytes.Bytes {
     b.freeze_from(0)
-    let root = b.compile(b.path[0].node.clone())
+    let root = b.compile(std.mem.replace(mut b.path[0].node, OpenNode.new(false)))
     b.out.push_u64_le(b.count)
     b.out.push_u64_le(root)
     let sum = Crc.new()
@@ -184,7 +185,9 @@ priv fn pack_size(n: u64) -> u64 { if n == 0 { 1 } else { (71 - n.leading_zeros(
 
 @overflow(wrap)
 priv fn push_packed(mut out: std.bytes.Bytes, n: u64, size: u64) {
-    for i in 0..size { out.push_byte(((n >> (8 * i)) & 255).to_u8()) }
+    let end = out.len() + size
+    out.push_u64_le(n)
+    out.truncate(end)
 }
 
 priv fn delta(from: u64, to: u64) -> u64 { if to == EMPTY_ADDRESS { EMPTY_ADDRESS } else { from - to } }

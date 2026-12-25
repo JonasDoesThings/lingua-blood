@@ -144,16 +144,10 @@ fwd = [int(x) for x in re.findall(r"^\s+(\d+),", ci[ci.index("COMMON_INPUTS: "):
 assert len(fwd) == 256 and sorted(fwd) == list(range(256))
 inv = [0] * 256
 for b, i in enumerate(fwd): inv[i] = b
-poly, crc = 0x82F63B78, []
-for i in range(256):
-    c = i
-    for _ in range(8): c = (c >> 1) ^ (poly if c & 1 else 0)
-    crc.append(c)
 o = [HEAD, "namespace lingua.fst\n",
      "/// Rank of each byte by how common it is; the 63 most common ones fit in a node's state byte.",
      arr("COMMON_INPUTS", "u8", [str(x) for x in fwd]),
-     "/// The inverse of `COMMON_INPUTS`.", arr("COMMON_INPUTS_INV", "u8", [str(x) for x in inv]),
-     "/// CRC-32C (Castagnoli), one byte at a time.", arr("CRC32C", "u32", [str(x) for x in crc])]
+     "/// The inverse of `COMMON_INPUTS`.", arr("COMMON_INPUTS_INV", "u8", [str(x) for x in inv])]
 (out.parent / "fst/tables.blood").write_text("\n".join(o))
 
 # ── Unicode ────────────────────────────────────────────────────────────────────────────────────
