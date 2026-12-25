@@ -11,19 +11,19 @@ We compared Blood with lingua-rs 1.9.0 on 600 subject lines, tickets and emails 
 
 | Runtime | Blood median | Rust median | Speedup | Blood p99 | Rust p99 |
 |---|--:|--:|--:|--:|--:|
-| Node.js 24.15.0 · WebAssembly | 0.025 | 2.180 | 85.6× | 0.089 | 7.422 |
-| Chromium 161.0.8219.4 · WebAssembly | 0.025 | 2.215 | 88.6× | 0.070 | 7.085 |
-| Native · one thread | 0.018 | 2.155 | 122.8× | 0.060 | 7.892 |
+| Node.js 24.15.0 · WebAssembly | 0.026 | 2.332 | 88.7× | 0.085 | 7.340 |
+| Chromium 161.0.8219.4 · WebAssembly | 0.025 | 2.160 | 86.4× | 0.075 | 7.170 |
+| Native · one thread | 0.017 | 2.099 | 122.0× | 0.055 | 6.792 |
 
 | Node.js | Blood port | lingua-rs (`wasm-pack`) |
 |---|--:|--:|
-| Average latency per text | 0.030 ms | 2.551 ms |
-| Loading the module and models | 42 ms | 133 ms |
-| First call | 2 ms | 41 ms |
-| Process RSS after the run | 332 MB | 673 MB |
+| Average latency per text | 0.030 ms | 2.658 ms |
+| Loading the module and models | 41 ms | 114 ms |
+| First call | 2 ms | 37 ms |
+| Process RSS after the run | 332 MB | 672 MB |
 | Peak process RSS | 332 MB | 943 MB |
 
-Measured with Blood 0.0.19 on Apple M1 Pro with macOS 15.8.3. [Full results](BENCHMARK.md) include parallel and low accuracy tests, loading times and memory use.
+Measured with Blood 0.0.22 on Apple M1 Pro with macOS 15.8.5. [Full results](BENCHMARK.md) include parallel and low accuracy tests, loading times and memory use.
 <!-- end -->
 
 ## Use from Node.js
