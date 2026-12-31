@@ -57,7 +57,7 @@ This downloads 266 MB of models. Detection blocks the thread it runs on, so a we
 ## Use from Blood
 
 ```sh
-blood pkg add github:JonasDoesThings/lingua-blood@v1.0.0-rc.2 --path lingua --caps Fs,Scheduler,Random
+blood pkg add github:JonasDoesThings/lingua-blood@v1.0.0-rc.3 --path lingua --caps Fs,Scheduler,Random
 ```
 
 Create `models.bin` first, as shown under [Build](#build).
