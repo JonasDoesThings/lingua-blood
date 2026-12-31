@@ -128,6 +128,18 @@ pub fn Detector.compute_language_confidence_values_utf8(d: Detector, models: Mod
     d.confidence_values(models, text, d.languages)
 }
 
+/// Writes confidence values (`f64` LE bits in `out[0..608]`, language indices in `out[608..684]`)
+/// directly into `out`, avoiding a heap `Vec` allocation at FFI/WASM boundaries.
+pub fn Detector.write_confidence_values_utf8(d: Detector, models: Models, text: [u8], mut out: [u8]) -> u32 fails { std.Malformed } requires out.len() >= 684 {
+    std.bytes.validate_utf8(text)?
+    d.write_confidence_values_from(models, text, d.languages, mut out)
+}
+
+/// Same as `write_confidence_values_utf8` for an already-valid `str`.
+pub fn Detector.write_confidence_values(d: Detector, models: Models, text: str, mut out: [u8]) -> u32 requires out.len() >= 684 {
+    d.write_confidence_values_from(models, text, d.languages, mut out)
+}
+
 /// The confidence for one language, 0.0 when the detector doesn't know it.
 pub fn Detector.compute_language_confidence(d: Detector, models: Models, text: str, language: Language) -> f64 {
     if !d.languages.has(language) { return 0.0 }
@@ -185,14 +197,16 @@ priv fn Detector.detect_language_from(d: Detector, models: Models, text: [u8], l
     .Some(ALL_LANGUAGES[best])
 }
 
-/// Highest confidence first; equal ones in declaration order.
-priv fn Detector.confidence_values(d: Detector, models: Models, text: [u8], languages: LanguageSet) -> Vec<ConfidenceValue> {
-    let ranked: Vec<ConfidenceValue> = Vec.with_capacity(languages.len())
-    let values: [f64; 76] = [0.0; 76]
+/// Ranks `languages` by `values` (highest first, ties in declaration order) into `ranked_vals` and `ranked_langs`.
+@overflow(wrap)
+priv fn rank_confidences(settled: Option<Language>, values: [f64; 76], languages: LanguageSet, mut ranked_vals: [f64; 76], mut ranked_langs: [u8; 76]) -> u64 {
+    let out_len: u64 = 0
     let rest = languages
-    if d.estimate(models, text, languages, mut values) is .Some(language) {
-        ranked.push(ConfidenceValue { language, value: 1.0 })
-        rest = rest.without(LanguageSet.of([language]))
+    if settled is .Some(language) {
+        ranked_vals[0] = 1.0
+        ranked_langs[0] = language.index().to_u8()
+        out_len = 1
+        rest.remove(language)
     } else {
         // Sorting whole numbers is faster than sorting values with a comparison function. The language
         // takes the place of the lowest seven bits, so values that differ only there are put right below.
@@ -212,29 +226,78 @@ priv fn Detector.confidence_values(d: Detector, models: Models, text: [u8], lang
         }
         for k in 0..count {
             let i = keys[k] & 127
-            let v = ConfidenceValue { language: ALL_LANGUAGES[i], value: values[i] }
-            let at = ranked.len()
-            ranked.push(v)
-            while at > 0 && (ranked[at - 1].value < v.value || ranked[at - 1].value == v.value && ranked[at - 1].language.index() > i) {
-                ranked[at] = ranked[at - 1]
+            let val = values[i]
+            let at = out_len
+            while at > 0 && (ranked_vals[at - 1] < val || ranked_vals[at - 1] == val && ranked_langs[at - 1].to_u64() > i) {
+                ranked_vals[at] = ranked_vals[at - 1]
+                ranked_langs[at] = ranked_langs[at - 1]
                 at -= 1
             }
-            ranked[at] = v
-            rest = rest.without(LanguageSet.of([v.language]))
+            ranked_vals[at] = val
+            ranked_langs[at] = i.to_u8()
+            out_len += 1
+            rest.remove(ALL_LANGUAGES[i])
         }
     }
-    while !rest.is_empty() { ranked.push(ConfidenceValue { language: ALL_LANGUAGES[rest.take_first()], value: 0.0 }) }
+    while !rest.is_empty() {
+        ranked_vals[out_len] = 0.0
+        ranked_langs[out_len] = rest.take_first().to_u8()
+        out_len += 1
+    }
+    out_len
+}
+
+/// Highest confidence first; equal ones in declaration order.
+@overflow(wrap)
+priv fn Detector.confidence_values(d: Detector, models: Models, text: [u8], languages: LanguageSet) -> Vec<ConfidenceValue> {
+    let values: [f64; 76] = [0.0; 76]
+    let settled = d.estimate(models, text, languages, mut values)
+    let ranked_vals: [f64; 76] = [0.0; 76]
+    let ranked_langs: [u8; 76] = [0; 76]
+    let len = rank_confidences(settled, values, languages, mut ranked_vals, mut ranked_langs)
+    let ranked: Vec<ConfidenceValue> = Vec.with_capacity(len)
+    for i in 0..len { ranked.push(ConfidenceValue { language: ALL_LANGUAGES[ranked_langs[i].to_u64()], value: ranked_vals[i] }) }
     ranked
 }
+
+@overflow(wrap)
+priv fn Detector.write_confidence_values_from(d: Detector, models: Models, text: [u8], languages: LanguageSet, mut out: [u8]) -> u32 requires out.len() >= 684 {
+    let values: [f64; 76] = [0.0; 76]
+    let settled = d.estimate(models, text, languages, mut values)
+    let ranked_vals: [f64; 76] = [0.0; 76]
+    let ranked_langs: [u8; 76] = [0; 76]
+    let len = rank_confidences(settled, values, languages, mut ranked_vals, mut ranked_langs)
+    for i in 0..len {
+        std.bytes.store_u64_le_slice(mut out, i * 8, std.f64.to_bits(ranked_vals[i]))
+        out[608 + i] = ranked_langs[i]
+    }
+    len.to_u32()
+}
+
+/// Inputs up to this byte length keep lowercased text and word spans in the thread arena;
+/// larger documents use growable heap buffers so peak memory stays bounded (especially on wasm32).
+priv const ARENA_TEXT_LIMIT: u64 = 4096
 
 /// Fills in the confidence per language number. They add up to 1.0 or are all 0.0. When something
 /// other than the scores settles the language, returns it instead.
 priv fn Detector.estimate(d: Detector, models: Models, text: [u8], languages: LanguageSet, mut values: [f64; 76]) -> Option<Language> {
     let (from, to) = unicode.trimmed(text)
-    let lowered = std.bytes.Bytes.with_capacity(to - from)
-    unicode.lowercase(text[from..to], mut lowered)
+    let trimmed = text[from..to]
+    if trimmed.len() <= ARENA_TEXT_LIMIT {
+        return provide { std.mem.Arena } {
+            let lowered_text = unicode.lowercase_in(trimmed)
+            let words = find_words_in(lowered_text)
+            d.estimate_words(models, lowered_text, words, languages, mut values)
+        }
+    }
+    let lowered = std.bytes.Bytes.with_capacity(trimmed.len())
+    unicode.lowercase(trimmed, mut lowered)
     let lowered_text: [u8] = lowered.view_of()
     let words = find_words(lowered_text)
+    d.estimate_words(models, lowered_text, words, languages, mut values)
+}
+
+priv fn Detector.estimate_words(d: Detector, models: Models, lowered_text: [u8], words: [Span], languages: LanguageSet, mut values: [f64; 76]) -> Option<Language> {
     if words.is_empty() { return .None }
 
     let windows = Windows.none()
@@ -245,21 +308,58 @@ priv fn Detector.estimate(d: Detector, models: Models, text: [u8], languages: La
     if d.detect_with_rules(lowered_text, words, languages) is .Some(language) { return among(languages, language) }
     if d.is_built_from_one_language { return .None }
 
-    let filtered = d.filter_by_rules(lowered_text, words, languages)
+    let (filtered, characters) = d.filter_by_rules_counted(lowered_text, words, languages)
     if filtered.len() < 2 { return filtered.first() }
-
-    let characters: u64 = 0
-    for w in words { characters += unicode.count(w.slice(lowered_text)) }
     if d.is_low_accuracy_mode_enabled && characters < 3 { return .None }
 
     let trigrams_only = characters >= 120 || d.is_low_accuracy_mode_enabled
+    let index = models.index(.Ngrams) ?? return .None
+    // A `Scores` has room for 63 languages. More than that are left only when the rules can't tell.
+    let halves = if filtered.len() < 64 { [filtered, LanguageSet.empty()] } else { [filtered.intersect(FIRST_HALF), filtered.without(FIRST_HALF)] }
+    if !d.is_low_accuracy_mode_enabled && lowered_text.len() <= CHUNK_THRESHOLD {
+        let (low, high) = letter_range(lowered_text, words)
+        if low > high { return .None }
+        let width = 32 - (high - low + 1).leading_zeros().to_u64()
+        if width * MAX_NGRAM_LENGTH <= 64 {
+            let size: u64 = if trigrams_only { 3 } else { MAX_NGRAM_LENGTH }
+            let least: u64 = if trigrams_only { 3 } else { 1 }
+            let coding = Coding.narrow(low, width, size)
+            provide { std.mem.Arena } {
+                let buf = std.slice.new(characters, 0u64)
+                let wn = fill_narrow_slice(lowered_text, words, coding, size, least, mut buf)
+                if wn == 0 { return .None }
+                std.slice.sort_u64(mut buf[0..wn])
+                let denominator: f64 = 0.0
+                let best: Option<Language> = .None
+                let best_sum: f64 = 0.0
+                let live = wn
+                for half in halves {
+                    if half.is_empty() { continue }
+                    let scores = Scores.new(half)
+                    live = index.score_narrow_in_place(mut buf[0..live], coding, trigrams_only, mut scores)
+                    let rest = half
+                    while !rest.is_empty() {
+                        let i = rest.take_first()
+                        let (total, first, count) = scores.result(ALL_LANGUAGES[i], trigrams_only)
+                        if total >= 0.0 { continue }
+                        if first < 0.0 && (best.is_none() || first >= best_sum) {
+                            best = .Some(ALL_LANGUAGES[i])
+                            best_sum = first
+                        }
+                        values[i] = std.f64.exp(if count == 0 { total } else { total / count.to_f64() })
+                        denominator += values[i]
+                    }
+                }
+                if denominator == 0.0 { return best }
+                for v in mut values { v = v / denominator }
+                return .None
+            }
+        }
+    }
     if !d.is_low_accuracy_mode_enabled {
         windows = if trigrams_only { Windows.of(lowered_text, words, 3, 3) } else { Windows.of(lowered_text, words, MAX_NGRAM_LENGTH, 1) }
         if windows.is_empty() { return .None }
     }
-    let index = models.index(.Ngrams) ?? return .None
-    // A `Scores` has room for 63 languages. More than that are left only when the rules can't tell.
-    let halves = if filtered.len() < 64 { [filtered, LanguageSet.empty()] } else { [filtered.intersect(FIRST_HALF), filtered.without(FIRST_HALF)] }
     let denominator: f64 = 0.0
     let best: Option<Language> = .None
     let best_sum: f64 = 0.0
@@ -321,6 +421,7 @@ priv fn sign_of(c: u32) -> u64 {
 @derive(Copy)
 priv struct TopTwo { first: u64, first_count: u32, second: u64, second_count: u32, distinct: u64 }
 
+@overflow(wrap)
 priv fn top_two(counts: [u32]) -> TopTwo {
     let t = TopTwo { first: 0, first_count: 0, second: 0, second_count: 0, distinct: 0 }
     for i in 0..counts.len() { t.add(i, counts[i]) }
@@ -328,6 +429,7 @@ priv fn top_two(counts: [u32]) -> TopTwo {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn TopTwo.add(mut t: TopTwo, i: u64, n: u32) {
     if n == 0 { return }
     t.distinct = t.distinct + 1
@@ -343,6 +445,7 @@ priv fn TopTwo.add(mut t: TopTwo, i: u64, n: u32) {
 }
 
 /// Identifies the language by alphabets and characters that belong to one language only.
+@overflow(wrap)
 fn Detector.detect_with_rules(d: Detector, text: [u8], words: [Span], languages: LanguageSet) -> Option<Language> {
     // No such alphabet or character is ASCII.
     let next = std.bytes.find_non_ascii(text, 0, text.len())
@@ -403,11 +506,20 @@ fn Detector.detect_with_rules(d: Detector, text: [u8], words: [Span], languages:
 
 /// Narrows the languages down to those that use the most frequent alphabet, and further to those
 /// that a sufficient number of telling characters points to.
-fn Detector.filter_by_rules(_d: Detector, text: [u8], words: [Span], languages: LanguageSet) -> LanguageSet {
+fn Detector.filter_by_rules(d: Detector, text: [u8], words: [Span], languages: LanguageSet) -> LanguageSet {
+    let (filtered, _) = d.filter_by_rules_counted(text, words, languages)
+    filtered
+}
+
+/// Same as `filter_by_rules`, also returning total scalar count across `words` so `estimate`
+/// avoids a second pass over the words.
+@overflow(wrap)
+priv fn Detector.filter_by_rules_counted(_d: Detector, text: [u8], words: [Span], languages: LanguageSet) -> (LanguageSet, u64) {
     let alphabet_counts: [u32; 18] = [0; 18]
     // How many words contain each of the characters of a rule, added up per rule.
     let votes: [u32; 64] = [0; 64]
     let has_votes = false
+    let total_chars: u64 = 0
     let latin = Alphabet.Latin.tag().to_u64()
     let next = std.bytes.find_non_ascii(text, 0, text.len())
 
@@ -417,7 +529,9 @@ fn Detector.filter_by_rules(_d: Detector, text: [u8], words: [Span], languages: 
         }
         if next >= word.to {
             // Words consist of letters, and all ASCII letters are Latin.
-            alphabet_counts[latin] = alphabet_counts[latin] + (word.to - word.from).to_u32()
+            let len = word.to - word.from
+            alphabet_counts[latin] = alphabet_counts[latin] + len.to_u32()
+            total_chars += len
             continue
         }
         let alphabet = unicode.properties(unicode.decode(text, word.from).value) & 31
@@ -442,17 +556,18 @@ fn Detector.filter_by_rules(_d: Detector, text: [u8], words: [Span], languages: 
                 has_votes = true
             }
         }
+        total_chars += characters.to_u64()
         if is_one_alphabet { alphabet_counts[(alphabet - 1).to_u64()] = alphabet_counts[(alphabet - 1).to_u64()] + characters }
     }
     let top = top_two(alphabet_counts)
-    if top.distinct == 0 { return languages }
+    if top.distinct == 0 { return (languages, total_chars) }
     if top.distinct > 1 {
         let is_all_equal = true
         for n in alphabet_counts { if n != 0 && n != top.first_count { is_all_equal = false } }
-        if is_all_equal { return languages }
+        if is_all_equal { return (languages, total_chars) }
     }
     let filtered = languages.intersect(LANGUAGES_IN[top.first])
-    if !has_votes { return filtered }
+    if !has_votes { return (filtered, total_chars) }
 
     let counts: [u32; 76] = [0; 76]
     for rule in 0..CHARACTER_RULE_COUNT {
@@ -470,7 +585,7 @@ fn Detector.filter_by_rules(_d: Detector, text: [u8], words: [Span], languages: 
         let i = rest.take_first()
         if counts[i] != 0 && counts[i].to_f64() >= half_word_count { subset.insert(ALL_LANGUAGES[i]) }
     }
-    if subset.is_empty() { filtered } else { subset }
+    (if subset.is_empty() { filtered } else { subset }, total_chars)
 }
 
 // ── Mixed-language text ────────────────────────────────────────────────────────────────────────

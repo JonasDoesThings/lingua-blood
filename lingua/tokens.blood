@@ -15,6 +15,7 @@ pub fn Span.slice(s: Span, text: [u8]) -> [u8] { text[s.from..s.to] }
 
 /// End of the token of a script that starts at `at`, whose first scalar has properties `p`.
 @inline
+@overflow(wrap)
 priv fn script_end(text: [u8], at: u64, first_len: u64, p: u16) -> u64 {
     let script = p & unicode.SCRIPT
     let end = at + first_len
@@ -33,6 +34,7 @@ priv fn is_ascii_letter(b: u8) -> bool { (b | 0x20) - 0x61 < 26 }
 
 /// End of the run of letters that goes on at `at`.
 @inline
+@overflow(wrap)
 priv fn letters_end(text: [u8], at: u64) -> u64 {
     let end = at
     while end < text.len() {
@@ -50,6 +52,7 @@ priv fn letters_end(text: [u8], at: u64) -> u64 {
 }
 
 /// The next word at or after `at`.
+@overflow(wrap)
 pub fn next_word(text: [u8], at: u64) -> Option<Span> {
     let i = at
     while i < text.len() {
@@ -79,6 +82,30 @@ pub fn find_words(text: [u8]) -> Vec<Span> {
     words
 }
 
+/// Every word of `text`, in order, backed by the caller's `std.mem.Arena`.
+@overflow(wrap)
+pub fn find_words_in(text: [u8]) -> [Span] needs { std.mem.Arena } {
+    let cap = text.len() / 3 + 8
+    let words = std.slice.new(cap, Span { from: 0, to: 0 })
+    let count: u64 = 0
+    let at: u64 = 0
+    while next_word(text, at) is .Some(w) {
+        if count == cap {
+            // Adjacent 1-byte ASCII letters merge into one word, so the densest UTF-8 sequence is
+            // alternating 1-byte ASCII and 2-byte script characters (at most 2 words per 3 bytes).
+            let grown_cap = (text.len() * 2) / 3 + 2
+            let grown = std.slice.new(grown_cap, Span { from: 0, to: 0 })
+            for i in 0..count { grown[i] = words[i] }
+            words = grown
+            cap = grown_cap
+        }
+        words[count] = w
+        count += 1
+        at = w.to
+    }
+    words[0..count]
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn is_ascii_space(b: u8) -> bool { b == 0x20 || (b - 0x09) < 5 }
@@ -87,6 +114,7 @@ priv fn is_ascii_space(b: u8) -> bool { b == 0x20 || (b - 0x09) < 5 }
 priv fn is_section_letter(c: u32, p: u16) -> bool { p & unicode.LETTER != 0 || c == 0x27 || c == 0x2d }
 
 /// The next word at or after `at` with the punctuation, digits and whitespace around it.
+@overflow(wrap)
 pub fn next_section(text: [u8], at: u64) -> Option<Span> {
     let from = at
     let i = at

@@ -102,15 +102,15 @@ priv fn find_input(data: [u8], sizes_at: u64, n: u64, b: u8) -> u64 {
         for i in 0..n { if data[sizes_at - i - 1] == b { return i } }
         return n
     }
-    let needle = std.simd.u8x16.splat(b)
     if n <= 16 {
+        let needle = std.simd.u8x16.splat(b)
         let m = (std.simd.u8x16.load(data, sizes_at - 16) == needle).bitmask()
         let valid = (m << 16) & (0xffff_ffffu32 << (32 - n).to_u32())
         if valid == 0 { n } else { valid.leading_zeros().to_u64() }
     } else {
-        let hi = (std.simd.u8x16.load(data, sizes_at - 16) == needle).bitmask()
-        let lo = (std.simd.u8x16.load(data, sizes_at - 32) == needle).bitmask()
-        let valid = ((hi << 16) | lo) & (0xffff_ffffu32 << (32 - n).to_u32())
+        let needle = std.simd.u8x32.splat(b)
+        let m = (std.simd.u8x32.load(data, sizes_at - 32) == needle).bitmask()
+        let valid = m & (0xffff_ffffu32 << (32 - n).to_u32())
         if valid == 0 { n } else { valid.leading_zeros().to_u64() }
     }
 }
@@ -268,12 +268,16 @@ fn Fst.visit_known<W: lingua.Window>(f: Fst, windows: [W], coding: lingua.Coding
     }
 }
 
-/// The distinct ngrams of sorted windows with their values, one group of eight cells per window.
+/// The distinct ngrams of sorted windows with their values, `stride` cells per window,
+/// backed by the caller's `std.mem.Arena`.
+@derive(Copy)
 struct Found {
     /// How many characters each window shares with the one before it. Those ngrams are not repeated.
-    shared: Vec<u8>
-    /// Cell `8 * window + length - 1`: `ABSENT` for an unknown ngram, `ENDED` after the last one.
-    values: Vec<u64>
+    shared: [u8]
+    /// Cell `stride * window + length - 1`: `ABSENT` for an unknown ngram, `ENDED` after the last one.
+    values: [u64]
+    count: u64
+    stride: u64
 }
 
 pub const ABSENT: u64 = 0xffff_ffff_ffff_ffffu64
@@ -283,37 +287,82 @@ pub const ENDED: u64 = 0xffff_ffff_ffff_fffeu64
 /// windows, not one window at a time: the nodes for a character don't depend on each other, so the
 /// CPU can fetch them from memory together. Windows of fewer than `least` characters are left out.
 @overflow(wrap)
-fn Fst.find_ngrams<W: lingua.Window + std.Copy>(f: Fst, windows: [W], coding: lingua.Coding, least: u64, longest: u64) -> Found {
-    let shared: Vec<u8> = Vec.with_capacity(windows.len())
-    let kept: Vec<W> = Vec.with_capacity(windows.len())
-    for i in 0..windows.len() {
+fn Fst.find_ngrams<W: lingua.Window + std.Copy + std.Clone>(f: Fst, windows: [W], coding: lingua.Coding, least: u64, longest: u64) -> Found needs { std.mem.Arena } {
+    let wn = windows.len()
+    if wn == 0 {
+        return Found { shared: std.slice.new(0, 0u8), values: std.slice.new(0, 0u64), count: 0, stride: longest }
+    }
+    let shared_all = std.slice.new(wn, 0u8)
+    let kept_all = std.slice.new(wn, windows[0])
+    let count: u64 = 0
+    for i in 0..wn {
         let w = windows[i]
         if w.scalar(least - 1, coding) == 0 { continue }
-        let n: u64 = if kept.is_empty() { 0 } else { kept[kept.len() - 1].shared(w, coding) }
+        let n: u64 = if count == 0 { 0 } else { kept_all[count - 1].shared(w, coding) }
         if n >= longest { continue }
-        shared.push(n.to_u8())
-        kept.push(w)
+        shared_all[count] = n.to_u8()
+        kept_all[count] = w
+        count += 1
     }
+    f.find_ngrams_compacted<W>(kept_all[0..count], shared_all[0..count], coding, longest)
+}
+
+/// Same as `find_ngrams`, compacting `windows` in place to avoid allocating a `kept` copy.
+@overflow(wrap)
+fn Fst.find_ngrams_in_place<W: lingua.Window + std.Copy + std.Clone>(f: Fst, mut windows: [W], coding: lingua.Coding, least: u64, longest: u64) -> Found needs { std.mem.Arena } {
+    let wn = windows.len()
+    if wn == 0 {
+        return Found { shared: std.slice.new(0, 0u8), values: std.slice.new(0, 0u64), count: 0, stride: longest }
+    }
+    let shared_all = std.slice.new(wn, 0u8)
+    let count: u64 = 0
+    for i in 0..wn {
+        let w = windows[i]
+        if w.scalar(least - 1, coding) == 0 { continue }
+        let n: u64 = if count == 0 { 0 } else { windows[count - 1].shared(w, coding) }
+        if n >= longest { continue }
+        shared_all[count] = n.to_u8()
+        windows[count] = w
+        count += 1
+    }
+    f.find_ngrams_compacted<W>(windows[0..count], shared_all[0..count], coding, longest)
+}
+
+@overflow(wrap)
+priv fn Fst.find_ngrams_compacted<W: lingua.Window + std.Copy + std.Clone>(f: Fst, kept: [W], shared: [u8], coding: lingua.Coding, longest: u64) -> Found needs { std.mem.Arena } {
     let count = kept.len()
-    let places: Vec<Place> = Vec.filled(count, Place { addr: f.root, out: 0 })
-    let values: Vec<u64> = Vec.filled(count * 8, ENDED)
+    let stride = longest
+    let places = std.slice.new(count, Place { addr: 0, out: 0 })
+    let values = std.slice.new(count * stride, ENDED)
+    let root = Place { addr: f.root, out: 0 }
     for n in 0..longest {
         if n > 0 {
             // Touch the nodes once, so that they are fetched together.
             let sum: u64 = 0
-            for i in 0..count { if places[i].addr != NOWHERE { sum += f.data[places[i].addr].to_u64() } }
+            for i in 0..count {
+                if shared[i].to_u64() <= n {
+                    let addr = places[i].addr
+                    if addr != NOWHERE && addr != EMPTY_ADDRESS { sum += f.data[addr].to_u64() }
+                }
+            }
             let _ = sum.black_box()
         }
+        let prev = root
         for i in 0..count {
-            if shared[i] > n { places[i] = places[i - 1]; continue }
+            if shared[i].to_u64() > n { places[i] = prev; continue }
             let c = kept[i].scalar(n, coding)
-            if c == 0 { places[i] = Place { addr: NOWHERE, out: 0 }; continue }
-            let p = follow(f, places[i], c)
+            if c == 0 {
+                prev = Place { addr: NOWHERE, out: 0 }
+                places[i] = prev
+                continue
+            }
+            let p = follow(f, if n == 0 { root } else { places[i] }, c)
+            prev = p
             places[i] = p
-            values[i * 8 + n] = value_at(f, p)
+            values[i * stride + n] = value_at(f, p)
         }
     }
-    Found { shared, values }
+    Found { shared, values, count, stride }
 }
 
 /// A transition count that didn't fit the state byte. 1 stands for 256, since a node with a
@@ -396,6 +445,7 @@ pub fn Cursor.key(s: Cursor) -> [u8] { s.key.view_of() }
 pub fn Cursor.value(s: Cursor) -> u64 { s.value }
 
 /// Moves to the next key; `false` after the last one. `f` must be the FST the cursor came from.
+@overflow(wrap)
 pub fn Cursor.next(mut s: Cursor, f: Fst) -> bool {
     if s.has_empty_key { s.has_empty_key = false; return true }
     while s.stack.len() > 0 {

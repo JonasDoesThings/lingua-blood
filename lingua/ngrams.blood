@@ -57,9 +57,14 @@ priv fn SpanSet.grow(mut s: SpanSet, text: [u8]) {
 
 // ── Windows ────────────────────────────────────────────────────────────────────────────────────
 
-/// How the characters of a text are stored in a `u64`: `width` bits each, counted from `base`.
+/// Reciprocals `ceil(65536 / w)` for `w` in `1..=12`, so `(lz * recip) >> 16 == lz / w` for all `lz <= 64`.
+priv const WIDTH_RECIP: [u64; 13] = [0, 65536, 32768, 21846, 16384, 13108, 10923, 9363, 8192, 7282, 6554, 5958, 5462]
+
+/// How the characters of a text are stored in a `u64`: `width` bits each, counted from `base`,
+/// right-aligned in the low `width * size` bits (`top_pad = 64 - width * size`) so narrow windows
+/// stay within 32 bits whenever `width * size <= 32` for faster radix sorting.
 @derive(Copy)
-struct Coding { base: u32, width: u64 }
+struct Coding { base: u32, width: u64, size: u64, top_pad: u64, recip: u64 }
 
 /// Up to five characters of a word in one number, the first character in the highest bits, 0 after
 /// the last one. Every ngram is the start of the window at its first character. Sorted windows are
@@ -77,13 +82,14 @@ impl Window for u64 {
     @inline(always)
     @overflow(wrap)
     fn scalar(w: u64, i: u64, coding: Coding) -> u32 {
-        let code = ((w << (coding.width * i)) >> (64 - coding.width)).to_u32()
+        if i >= coding.size { return 0 }
+        let code = ((w << (coding.top_pad + coding.width * i)) >> (64 - coding.width)).to_u32()
         if code == 0 { 0 } else { code + coding.base }
     }
     @inline(always)
     @overflow(wrap)
     fn shared(a: u64, b: u64, coding: Coding) -> u64 {
-        if a == b { MAX_NGRAM_LENGTH } else { (a ^ b).leading_zeros() / coding.width }
+        if a == b { MAX_NGRAM_LENGTH } else { (((a ^ b).leading_zeros() - coding.top_pad) * coding.recip) >> 16 }
     }
 }
 
@@ -109,7 +115,7 @@ impl Window for Wide {
 /// a window occurs here says nothing about the text. One of the lists is empty.
 struct Windows { narrow: Vec<u64>, wide: Vec<Wide>, coding: Coding }
 
-fn Windows.none() -> Windows { Windows { narrow: [], wide: [], coding: Coding { base: 0, width: 1 } } }
+fn Windows.none() -> Windows { Windows { narrow: [], wide: [], coding: Coding { base: 0, width: 1, size: MAX_NGRAM_LENGTH, top_pad: 64 - MAX_NGRAM_LENGTH, recip: 65536 } } }
 
 fn Windows.is_empty(w: Windows) -> bool { w.narrow.is_empty() && w.wide.is_empty() }
 
@@ -125,7 +131,7 @@ fn Windows.of(text: [u8], words: [Span], size: u64, least: u64) -> Windows requi
     if low > high { return w }
     let width = 32 - (high - low + 1).leading_zeros().to_u64()
     if width * MAX_NGRAM_LENGTH <= 64 {
-        w.coding = Coding { base: low - 1, width }
+        w.coding = Coding { base: low - 1, width, size, top_pad: 64 - width * size, recip: WIDTH_RECIP[width] }
         if text.len() > CHUNK_THRESHOLD {
             w.fill_narrow_chunked(text, words, size, least)
         } else {
@@ -144,7 +150,8 @@ fn Windows.of(text: [u8], words: [Span], size: u64, least: u64) -> Windows requi
 }
 
 /// The lowest and the highest character of the words. Any ASCII letter stands for `a` to `z`.
-priv fn letter_range(text: [u8], words: [Span]) -> (u32, u32) {
+@overflow(wrap)
+fn letter_range(text: [u8], words: [Span]) -> (u32, u32) {
     let low: u32 = 0x11_0000
     let high: u32 = 0
     for word in words {
@@ -165,20 +172,49 @@ priv fn letter_range(text: [u8], words: [Span]) -> (u32, u32) {
     (low, high)
 }
 
+/// Creates a `Coding` for narrow windows (`width * MAX_NGRAM_LENGTH <= 64`).
+@inline
+@overflow(wrap)
+fn Coding.narrow(low: u32, width: u64, size: u64) -> Coding {
+    Coding { base: low - 1, width, size, top_pad: 64 - width * size, recip: WIDTH_RECIP[width] }
+}
+
+/// Fills `out` with narrow windows without heap allocation (`out.len() >= characters`).
+@overflow(wrap)
+fn fill_narrow_slice(text: [u8], words: [Span], coding: Coding, size: u64, least: u64, mut out: [u64]) -> u64 {
+    let Coding { base, width, .. } = coding
+    let first_shift = width * (size - 1)
+    let needed = ((1u64 << width) - 1) << (width * (size - least))
+    let n: u64 = 0
+    for word in words {
+        let bits: u64 = 0
+        let at = word.to
+        while at > word.from {
+            let c = unicode.decode_before(text, at)
+            bits = ((c.value - base).to_u64() << first_shift) | (bits >> width)
+            if bits & needed != 0 {
+                out[n] = bits
+                n += 1
+            }
+            at -= c.len
+        }
+    }
+    n
+}
+
 /// Goes through each word backwards, where the next window is the last one moved by one character.
 @overflow(wrap)
 priv fn Windows.fill_narrow(mut w: Windows, text: [u8], words: [Span], size: u64, least: u64) {
-    let Coding { base, width } = w.coding
-    let all = 0xffff_ffff_ffff_ffffu64
-    let kept = all << (64 - width * size)
-    let needed = (all << (64 - width)) >> (width * (least - 1))
+    let Coding { base, width, .. } = w.coding
+    let first_shift = width * (size - 1)
+    let needed = ((1u64 << width) - 1) << (width * (size - least))
     w.narrow.reserve(text.len())
     for word in words {
         let bits: u64 = 0
         let at = word.to
         while at > word.from {
             let c = unicode.decode_before(text, at)
-            bits = (((c.value - base).to_u64() << (64 - width)) | (bits >> width)) & kept
+            bits = ((c.value - base).to_u64() << first_shift) | (bits >> width)
             if bits & needed != 0 { w.narrow.push(bits) }
             at -= c.len
         }
@@ -213,10 +249,9 @@ priv fn dedup_sorted_wide(mut v: Vec<Wide>) {
 
 @overflow(wrap)
 priv fn Windows.fill_narrow_chunked(mut w: Windows, text: [u8], words: [Span], size: u64, least: u64) {
-    let Coding { base, width } = w.coding
-    let all = 0xffff_ffff_ffff_ffffu64
-    let kept = all << (64 - width * size)
-    let needed = (all << (64 - width)) >> (width * (least - 1))
+    let Coding { base, width, .. } = w.coding
+    let first_shift = width * (size - 1)
+    let needed = ((1u64 << width) - 1) << (width * (size - least))
     let limit: u64 = CHUNK_THRESHOLD
     w.narrow.reserve(limit)
     for word in words {
@@ -224,7 +259,7 @@ priv fn Windows.fill_narrow_chunked(mut w: Windows, text: [u8], words: [Span], s
         let at = word.to
         while at > word.from {
             let c = unicode.decode_before(text, at)
-            bits = (((c.value - base).to_u64() << (64 - width)) | (bits >> width)) & kept
+            bits = ((c.value - base).to_u64() << first_shift) | (bits >> width)
             if bits & needed != 0 { w.narrow.push(bits) }
             at -= c.len
             if w.narrow.len() >= limit {
