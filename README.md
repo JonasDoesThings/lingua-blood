@@ -85,7 +85,7 @@ let language = detector.detect_language_of(models, "languages are awesome")
 
 ## Build
 
-Use Blood 0.0.22 to build this checkout.
+Use Blood 0.0.28 to build this checkout.
 
 ```sh
 git init out/lingua-rs
