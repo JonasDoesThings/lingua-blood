@@ -85,13 +85,15 @@ pub fn find_words(text: [u8]) -> Vec<Span> {
 /// Every word of `text`, in order, backed by the caller's `std.mem.Arena`.
 @overflow(wrap)
 pub fn find_words_in(text: [u8]) -> [Span] needs { std.mem.Arena } {
-    let cap = text.len() / 4 + 8
+    let cap = text.len() / 3 + 8
     let words = std.slice.new(cap, Span { from: 0, to: 0 })
     let count: u64 = 0
     let at: u64 = 0
     while next_word(text, at) is .Some(w) {
         if count == cap {
-            let grown_cap = text.len() + 1
+            // Adjacent 1-byte ASCII letters merge into one word, so the densest UTF-8 sequence is
+            // alternating 1-byte ASCII and 2-byte script characters (at most 2 words per 3 bytes).
+            let grown_cap = (text.len() * 2) / 3 + 2
             let grown = std.slice.new(grown_cap, Span { from: 0, to: 0 })
             for i in 0..count { grown[i] = words[i] }
             words = grown

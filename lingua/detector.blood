@@ -274,16 +274,30 @@ priv fn Detector.write_confidence_values_from(d: Detector, models: Models, text:
     len.to_u32()
 }
 
+/// Inputs up to this byte length keep lowercased text and word spans in the thread arena;
+/// larger documents use growable heap buffers so peak memory stays bounded (especially on wasm32).
+priv const ARENA_TEXT_LIMIT: u64 = 4096
+
 /// Fills in the confidence per language number. They add up to 1.0 or are all 0.0. When something
 /// other than the scores settles the language, returns it instead.
 priv fn Detector.estimate(d: Detector, models: Models, text: [u8], languages: LanguageSet, mut values: [f64; 76]) -> Option<Language> {
-    provide { std.mem.Arena } { d.estimate_in(models, text, languages, mut values) }
+    let (from, to) = unicode.trimmed(text)
+    let trimmed = text[from..to]
+    if trimmed.len() <= ARENA_TEXT_LIMIT {
+        return provide { std.mem.Arena } {
+            let lowered_text = unicode.lowercase_in(trimmed)
+            let words = find_words_in(lowered_text)
+            d.estimate_words(models, lowered_text, words, languages, mut values)
+        }
+    }
+    let lowered = std.bytes.Bytes.with_capacity(trimmed.len())
+    unicode.lowercase(trimmed, mut lowered)
+    let lowered_text: [u8] = lowered.view_of()
+    let words = find_words(lowered_text)
+    d.estimate_words(models, lowered_text, words, languages, mut values)
 }
 
-priv fn Detector.estimate_in(d: Detector, models: Models, text: [u8], languages: LanguageSet, mut values: [f64; 76]) -> Option<Language> needs { std.mem.Arena } {
-    let (from, to) = unicode.trimmed(text)
-    let lowered_text = unicode.lowercase_in(text[from..to])
-    let words = find_words_in(lowered_text)
+priv fn Detector.estimate_words(d: Detector, models: Models, lowered_text: [u8], words: [Span], languages: LanguageSet, mut values: [f64; 76]) -> Option<Language> {
     if words.is_empty() { return .None }
 
     let windows = Windows.none()
