@@ -29,6 +29,13 @@ pub fn LanguageSet.insert(mut s: LanguageSet, l: Language) {
     if i < 64 { s.lo = s.lo | (1u64 << i) } else { s.hi = s.hi | (1u64 << (i - 64)) }
 }
 
+@inline
+@overflow(wrap)
+pub fn LanguageSet.remove(mut s: LanguageSet, l: Language) {
+    let i = l.index()
+    if i < 64 { s.lo = s.lo & ~(1u64 << i) } else { s.hi = s.hi & ~(1u64 << (i - 64)) }
+}
+
 /// Takes the first language out of a set that isn't empty and returns its number.
 @inline(always)
 @overflow(wrap)
@@ -57,9 +64,12 @@ pub fn LanguageSet.intersect(a: LanguageSet, b: LanguageSet) -> LanguageSet { La
 pub fn LanguageSet.without(a: LanguageSet, b: LanguageSet) -> LanguageSet { LanguageSet { lo: a.lo & ~b.lo, hi: a.hi & ~b.hi } }
 
 /// The first language of the set in declaration order.
+@inline
+@overflow(wrap)
 pub fn LanguageSet.first(s: LanguageSet) -> Option<Language> {
-    for l in ALL_LANGUAGES { if s.has(l) { return .Some(l) } }
-    .None
+    if s.lo != 0 { .Some(ALL_LANGUAGES[s.lo.trailing_zeros()]) }
+    else if s.hi != 0 { .Some(ALL_LANGUAGES[64 + s.hi.trailing_zeros()]) }
+    else { .None }
 }
 
 pub fn LanguageSet.to_vec(s: LanguageSet) -> Vec<Language> { [l for l in ALL_LANGUAGES if s.has(l)] }
@@ -70,7 +80,7 @@ pub fn Language.index(l: Language) -> u64 { l.tag().to_u64() }
 
 /// Finds a language by its English name, ignoring ASCII case.
 pub fn Language.from_name(name: str) -> Option<Language> {
-    for l in ALL_LANGUAGES { if equals_ignoring_ascii_case(l.name(), name) { return .Some(l) } }
+    for l in ALL_LANGUAGES { if std.text.eq_ignore_ascii_case(l.name(), name) { return .Some(l) } }
     .None
 }
 
@@ -83,19 +93,13 @@ pub fn Language.from_iso_code_639_3(code: IsoCode639_3) -> Language { LANGUAGE_O
 
 
 pub fn IsoCode639_1.from_name(name: str) -> Option<IsoCode639_1> {
-    for c in ALL_ISO_CODES_639_1 { if equals_ignoring_ascii_case(c.name(), name) { return .Some(c) } }
+    for c in ALL_ISO_CODES_639_1 { if std.text.eq_ignore_ascii_case(c.name(), name) { return .Some(c) } }
     .None
 }
 
 pub fn IsoCode639_3.from_name(name: str) -> Option<IsoCode639_3> {
-    for c in ALL_ISO_CODES_639_3 { if equals_ignoring_ascii_case(c.name(), name) { return .Some(c) } }
+    for c in ALL_ISO_CODES_639_3 { if std.text.eq_ignore_ascii_case(c.name(), name) { return .Some(c) } }
     .None
-}
-
-priv fn equals_ignoring_ascii_case(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() { if std.text.ascii_lower(a.byte(i)) != std.text.ascii_lower(b.byte(i)) { return false } }
-    true
 }
 
 /// Whether the language is written in `alphabet`.

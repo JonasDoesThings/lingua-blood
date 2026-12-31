@@ -59,12 +59,7 @@ pub fn confidence_values(state: [u8], models: [u8], text: [u8], mut out: [u8]) -
     if state.len() < lingua.DETECTOR_STATE_BYTES || out.len() < CONFIDENCE_BYTES { return 0 }
     let d = lingua.Detector.from_state(state)
     let m = lingua.Models.trusted(models)
-    let values = d.compute_language_confidence_values_utf8(m, text) ?? d.compute_language_confidence_values(m, "")
-    for i in 0..values.len() {
-        std.bytes.store_u64_le_slice(mut out, i * 8, std.f64.to_bits(values[i].value))
-        out[608 + i] = values[i].language.index().to_u8()
-    }
-    values.len().to_u32()
+    d.write_confidence_values_utf8(m, text, mut out) ?? d.write_confidence_values(m, "", mut out)
 }
 
 /// Confidence of one language, by number.

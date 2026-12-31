@@ -70,31 +70,60 @@ priv fn lower_scalar(c: u32) -> u32 {
     if lo < LOWER_FROM.len() && LOWER_FROM[lo] == c { LOWER_TO[lo] } else { c }
 }
 
-@inline(always)
+@cold
 @overflow(wrap)
 priv fn push_scalar(mut out: std.bytes.Bytes, c: u32) {
-    if c < 0x80 { out.push_byte(c.to_u8()) }
-    else if c < 0x800 {
-        out.push_byte((0xc0 | (c >> 6)).to_u8())
-        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    let buf: [u8; 4] = [0; 4]
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        buf[0] = (0xc0 | (c >> 6)).to_u8()
+        buf[1] = (0x80 | (c & 0x3f)).to_u8()
+        out.push_bytes(buf[0..2])
     } else if c < 0x10000 {
-        out.push_byte((0xe0 | (c >> 12)).to_u8())
-        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
-        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+        buf[0] = (0xe0 | (c >> 12)).to_u8()
+        buf[1] = (0x80 | ((c >> 6) & 0x3f)).to_u8()
+        buf[2] = (0x80 | (c & 0x3f)).to_u8()
+        out.push_bytes(buf[0..3])
     } else {
-        out.push_byte((0xf0 | (c >> 18)).to_u8())
-        out.push_byte((0x80 | ((c >> 12) & 0x3f)).to_u8())
-        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
-        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+        buf[0] = (0xf0 | (c >> 18)).to_u8()
+        buf[1] = (0x80 | ((c >> 12) & 0x3f)).to_u8()
+        buf[2] = (0x80 | ((c >> 6) & 0x3f)).to_u8()
+        buf[3] = (0x80 | (c & 0x3f)).to_u8()
+        out.push_bytes(buf[0..4])
     }
 }
 
+@cold
+@overflow(wrap)
+priv fn lowercase_non_ascii(text: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let c = decode(text, at)
+    if c.value == 0x3a3 {
+        push_scalar(mut out, if is_final_sigma(text, at) { 0x3c2 } else { 0x3c3 })
+    } else if c.value == 0x130 {
+        let buf: [u8; 3] = [0x69, 0xcc, 0x87]
+        out.push_bytes(buf[0..3])
+    } else {
+        push_scalar(mut out, lower_scalar(c.value))
+    }
+    c.len
+}
+
 /// Appends the lowercase form of `text`, like Rust's `str::to_lowercase`.
+@overflow(wrap)
 pub fn lowercase(text: [u8], mut out: std.bytes.Bytes) {
     let i: u64 = 0
     let n = text.len()
     out.reserve(n)
     while i < n {
+        if i + 32 <= n {
+            let v = std.simd.u8x32.load(text, i)
+            if (v >= 0x80u8).bitmask() == 0 {
+                out.push_bytes(std.simd.u8x32.to_array(std.simd.u8x32.to_ascii_lower(v)))
+                i += 32
+                continue
+            }
+        }
         let b = text[i]
         if b < 0x80 {
             if i + 16 <= n {
@@ -109,21 +138,117 @@ pub fn lowercase(text: [u8], mut out: std.bytes.Bytes) {
             i += 1
             continue
         }
-        let c = decode(text, i)
-        if c.value == 0x3a3 {
-            push_scalar(mut out, if is_final_sigma(text, i) { 0x3c2 } else { 0x3c3 })
-        } else if c.value == 0x130 {
-            push_scalar(mut out, 0x69)
-            push_scalar(mut out, 0x307)
-        } else {
-            push_scalar(mut out, lower_scalar(c.value))
-        }
-        i += c.len
+        i += lowercase_non_ascii(text, i, mut out)
     }
+}
+
+@cold
+@overflow(wrap)
+priv fn write_scalar_slice(mut out: [u8], pos: u64, c: u32) -> u64 {
+    if c < 0x80 {
+        out[pos] = c.to_u8()
+        pos + 1
+    } else if c < 0x800 {
+        out[pos] = (0xc0 | (c >> 6)).to_u8()
+        out[pos + 1] = (0x80 | (c & 0x3f)).to_u8()
+        pos + 2
+    } else if c < 0x10000 {
+        out[pos] = (0xe0 | (c >> 12)).to_u8()
+        out[pos + 1] = (0x80 | ((c >> 6) & 0x3f)).to_u8()
+        out[pos + 2] = (0x80 | (c & 0x3f)).to_u8()
+        pos + 3
+    } else {
+        out[pos] = (0xf0 | (c >> 18)).to_u8()
+        out[pos + 1] = (0x80 | ((c >> 12) & 0x3f)).to_u8()
+        out[pos + 2] = (0x80 | ((c >> 6) & 0x3f)).to_u8()
+        out[pos + 3] = (0x80 | (c & 0x3f)).to_u8()
+        pos + 4
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn lowercase_non_ascii_slice(text: [u8], at: u64, mut out: [u8], pos: u64) -> (u64, u64) {
+    let c = decode(text, at)
+    let next_pos = if c.value == 0x3a3 {
+        write_scalar_slice(mut out, pos, if is_final_sigma(text, at) { 0x3c2 } else { 0x3c3 })
+    } else if c.value == 0x130 {
+        out[pos] = 0x69
+        out[pos + 1] = 0xcc
+        out[pos + 2] = 0x87
+        pos + 3
+    } else {
+        write_scalar_slice(mut out, pos, lower_scalar(c.value))
+    }
+    (c.len, next_pos)
+}
+
+/// Returns `text` lowercased into the caller's `std.mem.Arena`, or `text` unchanged (zero copy)
+/// when it is already lowercase ASCII.
+@overflow(wrap)
+pub fn lowercase_in(text: [u8]) -> [u8] needs { std.mem.Arena } {
+    let n = text.len()
+    let i: u64 = 0
+    while i + 32 <= n {
+        let v = std.simd.u8x32.load(text, i)
+        if (v >= 0x80u8).bitmask() != 0 || std.simd.u8x32.in_range(v, 0x41u8, 0x5au8).bitmask() != 0 { break }
+        i += 32
+    }
+    while i < n {
+        let b = text[i]
+        if b >= 0x80 || (b >= 0x41 && b <= 0x5a) { break }
+        i += 1
+    }
+    if i == n { return text }
+
+    // Unicode lowercase expands UTF-8 byte length by at most 1.5x (U+0130: 2 -> 3 bytes).
+    let out = std.slice.new(n + n / 2 + 4, 0u8)
+    let k: u64 = 0
+    while k + 32 <= i {
+        std.simd.u8x32.store(std.simd.u8x32.load(text, k), mut out, k)
+        k += 32
+    }
+    while k < i {
+        out[k] = text[k]
+        k += 1
+    }
+    let pos = i
+    while i < n {
+        if i + 32 <= n {
+            let v = std.simd.u8x32.load(text, i)
+            if (v >= 0x80u8).bitmask() == 0 {
+                std.simd.u8x32.store(std.simd.u8x32.to_ascii_lower(v), mut out, pos)
+                i += 32
+                pos += 32
+                continue
+            }
+        }
+        let b = text[i]
+        if b < 0x80 {
+            if i + 16 <= n {
+                let v = std.simd.u8x16.load(text, i)
+                if (v >= 0x80u8).bitmask() == 0 {
+                    std.simd.u8x16.store(std.simd.u8x16.to_ascii_lower(v), mut out, pos)
+                    i += 16
+                    pos += 16
+                    continue
+                }
+            }
+            out[pos] = std.text.ascii_lower(b)
+            i += 1
+            pos += 1
+            continue
+        }
+        let (step, next_pos) = lowercase_non_ascii_slice(text, i, mut out, pos)
+        i += step
+        pos = next_pos
+    }
+    out[0..pos]
 }
 
 /// Unicode's Final_Sigma condition: a cased letter before and none after, skipping case-ignorable
 /// characters on both sides.
+@overflow(wrap)
 priv fn is_final_sigma(text: [u8], at: u64) -> bool {
     let before = false
     let i = at
@@ -144,6 +269,7 @@ priv fn is_final_sigma(text: [u8], at: u64) -> bool {
 }
 
 /// Byte range of `text` without leading and trailing whitespace.
+@overflow(wrap)
 pub fn trimmed(text: [u8]) -> (u64, u64) {
     let from: u64 = 0
     let to = text.len()
@@ -165,6 +291,18 @@ pub fn trimmed(text: [u8]) -> (u64, u64) {
 @overflow(wrap)
 pub fn count(text: [u8]) -> u64 {
     let n: u64 = 0
-    for b in text { if (b & 0xc0) != 0x80 { n += 1 } }
+    let i: u64 = 0
+    let len = text.len()
+    let mask = std.simd.u8x32.splat(0xc0u8)
+    let cont = std.simd.u8x32.splat(0x80u8)
+    while i + 32 <= len {
+        let v = std.simd.u8x32.load(text, i)
+        n += ((v & mask) != cont).bitmask().popcount().to_u64()
+        i += 32
+    }
+    while i < len {
+        if (text[i] & 0xc0) != 0x80 { n += 1 }
+        i += 1
+    }
     n
 }
